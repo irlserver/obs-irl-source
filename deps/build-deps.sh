@@ -277,9 +277,6 @@ build_zlib() {
 		"zlib-${ZLIB_VERSION}.tar.gz" "${ZLIB_SHA256}"
 	extract "zlib-${ZLIB_VERSION}.tar.gz" "zlib-${ZLIB_VERSION}"
 
-	# ZLIB_BUILD_TESTING is what 1.3.2 renamed ZLIB_BUILD_EXAMPLES to; both
-	# are passed so either version builds only the library.
-	#
 	# ZLIB_BUILD_SHARED/STATIC are zlib's own switches and both default ON;
 	# it does not honour BUILD_SHARED_LIBS from cmake_common. Left alone it
 	# installs z.dll plus an *import* z.lib alongside the static library,
@@ -291,13 +288,12 @@ build_zlib() {
 		"${cmake_common[@]}" \
 		-DZLIB_BUILD_SHARED=OFF \
 		-DZLIB_BUILD_STATIC=ON \
-		-DZLIB_BUILD_TESTING=OFF \
-		-DZLIB_BUILD_EXAMPLES=OFF
+		-DZLIB_BUILD_TESTING=OFF
 	cmake --build "$(npath "${src}/zlib-${ZLIB_VERSION}/build")" --parallel "${jobs}"
 	cmake --install "$(npath "${src}/zlib-${ZLIB_VERSION}/build")"
 
-	# Belt and braces: if a future zlib renames those switches the way 1.3.2
-	# renamed its static target, fail here rather than link a DLL.
+	# Belt and braces: if a future zlib renames those switches, fail here
+	# rather than link a DLL.
 	if [[ -f ${prefix}/bin/z.dll || -f ${prefix}/bin/zlib1.dll ]]; then
 		echo "zlib installed a DLL; the bundled stack must be static" >&2
 		exit 1
@@ -309,44 +305,11 @@ build_zlib() {
 	#     -lz)   echo zlib.lib ;;
 	#     -l*)   echo ${flag#-l}.lib ;;
 	#
-	# Under zlib 1.3.1 that name existed by accident, as the *shared*
-	# import library (1.3.1 named the DLL target zlib; 1.3.2 renamed it to
-	# z). So the Windows build has been linking zlib dynamically all along,
-	# and turning the DLL off is what finally made the missing name visible
-	# as LNK1181: cannot open input file 'zlib.lib'.
-	#
-	# Provide both spellings from the static archive: zlib.lib is what
-	# FFmpeg links, z.lib is what the generic -l handling in the CMake
-	# description below resolves.
-	ensure_msvc_lib_name z zs zlibstatic zlib
-	ensure_msvc_lib_name zlib zs zlibstatic z
-
-	# zconf.h.cmakein still carries an autoconf-era block:
-	#
-	#     #ifdef HAVE_UNISTD_H
-	#     #  define Z_HAVE_UNISTD_H
-	#     #endif
-	#
-	# CMake probes for unistd.h, does not find it under MSVC, and correctly
-	# leaves Z_HAVE_UNISTD_H undefined earlier in the file. That block then
-	# defines it anyway, because FFmpeg's config.h contains
-	# "#define HAVE_UNISTD_H 0" and #ifdef is true for a value of zero. The
-	# header goes on to include <unistd.h>, which MSVC does not have, and
-	# every FFmpeg source that touches zlib fails to compile.
-	#
-	# zlib's own ./configure rewrites this line for exactly this reason. The
-	# CMake path does not, so do it here.
-	local zconf="${prefix}/include/zconf.h"
-	if [[ -f ${zconf} ]]; then
-		sed -i.bak \
-			's!^#ifdef HAVE_UNISTD_H.*!#if 0 /* patched: MSVC has no unistd.h, and FFmpeg defines HAVE_UNISTD_H to 0 */!' \
-			"${zconf}"
-		rm -f "${zconf}.bak"
-		if grep -q '^#ifdef HAVE_UNISTD_H' "${zconf}"; then
-			echo "failed to patch HAVE_UNISTD_H out of ${zconf}" >&2
-			exit 1
-		fi
-	fi
+	# zlib names its static archive libzs.lib under MSVC, so provide both
+	# spellings from it: zlib.lib is what FFmpeg links, z.lib is what the
+	# generic -l handling in the CMake description below resolves.
+	ensure_msvc_lib_name z libzs
+	ensure_msvc_lib_name zlib libzs
 
 	mark_built zlib "${ZLIB_VERSION}"
 }
