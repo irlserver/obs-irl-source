@@ -301,7 +301,7 @@ impl FormatContext {
         (0..count).filter_map(move |i| self.stream(i))
     }
 
-    fn stream(&self, index: usize) -> Option<StreamRef<'_>> {
+    pub fn stream(&self, index: usize) -> Option<StreamRef<'_>> {
         // SAFETY: `self.ptr` is an open context; `streams` is an array of
         // `nb_streams` non-null pointers.
         unsafe {

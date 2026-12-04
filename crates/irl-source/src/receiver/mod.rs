@@ -46,11 +46,11 @@ impl ReceiverFlags {
 /// per-connection flags, the two frame intakes, and the reusable packet and
 /// frame.
 ///
-/// The stream properties the decode path needs (`audio_tb`, `video_tb`,
-/// `video_codec_id`) are cached here at open time on purpose: a
-/// [`ffmpeg::StreamRef`] borrows the [`ffmpeg::FormatContext`] immutably while
-/// `read_frame` needs it mutably, so nothing may hold a `StreamRef` across the
-/// read loop.
+/// The stream properties the decode path needs (`audio_tb`, `video_tb`, and
+/// the codec each decoder was opened for) are cached here at open time on
+/// purpose: a [`ffmpeg::StreamRef`] borrows the [`ffmpeg::FormatContext`]
+/// immutably while `read_frame` needs it mutably, so nothing may hold a
+/// `StreamRef` across the read loop.
 pub struct Receiver {
     shared: Arc<Shared>,
     fmt: Option<ffmpeg::FormatContext>,
@@ -63,6 +63,10 @@ pub struct Receiver {
     video_stream_idx: i32,
     audio_tb: ffmpeg::Rational,
     video_tb: ffmpeg::Rational,
+    /// The codec each decoder was opened for, `AV_CODEC_ID_NONE` without one.
+    /// A stream that no longer matches has a new sender behind it.
+    audio_codec_id: ffmpeg::AVCodecID,
+    video_codec_id: ffmpeg::AVCodecID,
     /// What the previous session on this thread carried, so a reconnect can
     /// probe fast. Cleared at thread start, never by `close_ffmpeg`, so a
     /// settings-forced restart always probes in full.
@@ -94,6 +98,8 @@ impl Receiver {
             video_stream_idx: -1,
             audio_tb: ffmpeg::Rational::new(0, 1),
             video_tb: ffmpeg::Rational::new(0, 1),
+            audio_codec_id: ffmpeg::AVCodecID::AV_CODEC_ID_NONE,
+            video_codec_id: ffmpeg::AVCodecID::AV_CODEC_ID_NONE,
             prev_had_video: false,
             prev_had_audio: false,
             eagain_since_us: 0,
@@ -184,6 +190,10 @@ impl Receiver {
             }
 
             let index = self.pkt.stream_index();
+            if self.ended_by_codec_change(index) {
+                self.pkt.unref();
+                continue;
+            }
             if index == self.audio_stream_idx && self.audio_dec.is_some() {
                 self.handle_audio_packet();
             } else if index == self.video_stream_idx {

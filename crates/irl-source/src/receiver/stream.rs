@@ -3,7 +3,9 @@
 use std::ffi::CString;
 use std::sync::atomic::Ordering::Relaxed;
 
-use ffmpeg::{AVPixelFormat, Codec, CodecContext, HwDeviceContext, MediaType, StreamRef};
+use ffmpeg::{
+    AVCodecID, AVPixelFormat, Codec, CodecContext, HwDeviceContext, MediaType, StreamRef,
+};
 use irl_core::{HwDecode, consts};
 
 use crate::audio;
@@ -291,6 +293,8 @@ impl Receiver {
             video_stream_idx,
             audio_tb,
             video_tb,
+            audio_codec_id,
+            video_codec_id,
             using_hw_decode,
             flags,
             ..
@@ -305,6 +309,7 @@ impl Receiver {
                     match open_decoder(&stream, hw_decode, hw_device, using_hw_decode) {
                         Some(dec) => {
                             *video_stream_idx = index as i32;
+                            *video_codec_id = codec_id;
                             flags.has_video_stream = true;
                             shared.flags.video_present.store(true, Relaxed);
                             *video_tb = stream.time_base();
@@ -345,6 +350,7 @@ impl Receiver {
                     match open_decoder(&stream, HwDecode::Off, hw_device, using_hw_decode) {
                         Some(dec) => {
                             *audio_stream_idx = index as i32;
+                            *audio_codec_id = codec_id;
                             flags.has_audio_stream = true;
                             shared.flags.audio_present.store(true, Relaxed);
                             *audio_tb = stream.time_base();
@@ -413,6 +419,8 @@ impl Receiver {
         self.shared.flags.audio_present.store(false, Relaxed);
         self.video_stream_idx = -1;
         self.shared.flags.video_present.store(false, Relaxed);
+        self.audio_codec_id = AVCodecID::AV_CODEC_ID_NONE;
+        self.video_codec_id = AVCodecID::AV_CODEC_ID_NONE;
         self.using_hw_decode = false;
 
         self.audio_in.reset();
@@ -449,17 +457,61 @@ impl Receiver {
         self.shared.is_active()
     }
 
-    /// Log, tear the connection down, blank the source, fade the buffered
-    /// audio out and reset the per-connection counters. The read loop
-    /// reconnects immediately afterwards.
+    /// Log, then end the connection; the read loop reconnects immediately
+    /// afterwards.
     pub(super) fn handle_stream_read_error(&mut self, err: ffmpeg::Error) {
-        let shared = self.shared.clone();
-        shared.flags.reconnecting.store(true, Relaxed);
         irl_warn!(
             "Stream read error: {err} (video_frames={}, audio_frames={})",
-            shared.conn.total_video_frames.load(Relaxed),
-            shared.conn.total_audio_frames.load(Relaxed)
+            self.shared.conn.total_video_frames.load(Relaxed),
+            self.shared.conn.total_audio_frames.load(Relaxed)
         );
+        self.end_connection();
+    }
+
+    /// End the connection if the stream behind a packet on `index` changed
+    /// codec since its decoder was opened. Returns whether it did; the read
+    /// loop then reconnects.
+    ///
+    /// A relay that keeps the player connected while one sender replaces
+    /// another on the same stream ID splices the new sender into the same
+    /// MPEG-TS. FFmpeg follows a codec change in the PMT, but the decoder
+    /// opened for the old sender cannot decode the new one: H.264 fed to an
+    /// HEVC decoder froze the picture for as long as the new sender streamed
+    /// (#46). A new connection probes the stream again, and the relay serves
+    /// it the new sender.
+    pub(super) fn ended_by_codec_change(&mut self, index: i32) -> bool {
+        let opened = if index == self.video_stream_idx {
+            self.video_codec_id
+        } else if index == self.audio_stream_idx {
+            self.audio_codec_id
+        } else {
+            return false;
+        };
+        let Some(now) = self
+            .fmt
+            .as_ref()
+            .and_then(|fmt| fmt.stream(index as usize))
+            .map(|stream| stream.codec_id())
+        else {
+            return false;
+        };
+        if now == opened {
+            return false;
+        }
+        irl_warn!(
+            "Stream {index} changed codec from {} to {} mid-connection, likely a new sender on the same stream; reconnecting to decode it",
+            ffmpeg::codec_name(opened),
+            ffmpeg::codec_name(now)
+        );
+        self.end_connection();
+        true
+    }
+
+    /// Tear the connection down, blank the source, fade the buffered audio
+    /// out and reset the per-connection counters.
+    fn end_connection(&mut self) {
+        let shared = self.shared.clone();
+        shared.flags.reconnecting.store(true, Relaxed);
 
         // Finish audio while its output clock is still current. Transport
         // teardown can block (notably SRT close), and the paused pump cannot

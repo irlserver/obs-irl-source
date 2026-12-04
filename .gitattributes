@@ -8,6 +8,7 @@
 *.vcxproj.filters text eol=crlf
 
 *.png binary
+*.ts binary
 *.jpg binary
 *.jpeg binary
 *.gif binary

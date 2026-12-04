@@ -87,6 +87,12 @@ libobs also compares timestamps unsigned, so a timestamp older than the one befo
 
 While an audio stream is present, the anchor frame's due time must come from the audio mapping, not the video-only fallback. The two disagree by about 100 ms (the fallback schedules the first frame one Target Buffer out; the mapping puts it at the first audio chunk), and libobs freezes whichever error the anchor frame carried into the connection's lip sync. So video holds until audio primes (the pump wakes the video thread when it publishes the mapping), drops frames the mapping lands more than a canvas tick in the past, and anchors on the first frame that is on time. A stream whose audio never primes goes ahead on the fallback after `VIDEO_ANCHOR_WAIT_MARGIN_MS` past the expected prime.
 
+## A new sender on a live connection
+
+A relay that keeps the player connected while one sender replaces another on the same stream ID (an SRT server whose idle timeout outlasts the switch) splices the new sender into the same MPEG-TS. Nothing in the transport says so, but the codec can change mid-stream (#46).
+
+- **The codec.** FFmpeg follows a codec change in the PMT, but the decoder opened for the old sender cannot decode the new one. The receiver checks each packet's stream against the codec its decoder was opened for, and on a change it ends the connection the way a read error does and reconnects at once, so the stream is probed again.
+
 ## Video delay
 
 A frame can only get the lead if it is in hand a lead before it is due. Its arrival margin (due time minus the OBS time its packet reached the video thread) is set by the sender. Video that leaves the encoder later than its audio has less margin, and once the skew exceeds what Target Buffer and the audio output lead cover, every frame is late. A late frame goes out on arrival, unpaced, and libobs drops one whenever two arrive inside a canvas tick: low fps.
