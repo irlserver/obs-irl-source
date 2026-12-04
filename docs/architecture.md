@@ -89,9 +89,10 @@ While an audio stream is present, the anchor frame's due time must come from the
 
 ## A new sender on a live connection
 
-A relay that keeps the player connected while one sender replaces another on the same stream ID (an SRT server whose idle timeout outlasts the switch) splices the new sender into the same MPEG-TS. Nothing in the transport says so, but the codec can change mid-stream (#46).
+A relay that keeps the player connected while one sender replaces another on the same stream ID (an SRT server whose idle timeout outlasts the switch) splices the new sender into the same MPEG-TS. Nothing in the transport says so, but two things can change mid-stream, and either one would freeze the picture (#46).
 
 - **The codec.** FFmpeg follows a codec change in the PMT, but the decoder opened for the old sender cannot decode the new one. The receiver checks each packet's stream against the codec its decoder was opened for, and on a change it ends the connection the way a read error does and reconnects at once, so the stream is probed again.
+- **The timeline.** The new sender's timestamps start over, behind the old sender's. The pacing queue is first in, first out, so the old sender's last frames would stay ahead of the new ones, and rescheduled against the new sender's audio they come due as far in the future as the old sender had been streaming. A decoded frame `LARGE_GAP_MS` or more behind the newest queued one drops the queue (`PacingQueue::drop_older_timeline`) and the video delay floor with it. Audio has already started over by then, since PTS repair treats the same jump as a timeline reset.
 
 ## Video delay
 
@@ -105,7 +106,7 @@ Because the delay is derived, nothing has to keep it in step with the audio. Whe
 - **After the anchor**, the measurement is the hand-over itself, and a raise moves the picture. It takes `VIDEO_DELAY_MIN_FRAMES` frames past due, spread across `VIDEO_DELAY_WINDOW_MS`. The delay is capped at `VIDEO_DELAY_MAX_MS`; a sender later than that anchors on its newest frame and plays unpaced.
 - **Relax.** Every frame handed over also reports the floor it needed at arrival. When every frame across the last `VIDEO_DELAY_RELAX_WINDOW_MS` (a sliding window, with no gap in the video longer than a raise window) needed less than the floor by more than `VIDEO_DELAY_RELAX_MIN_MS`, the floor comes down to what they needed plus a tick. Only the part of the floor above the offset is on screen. That part slews at the Catch-Up Speed, so video plays a few percent fast and nothing jumps, and the rest goes at once. A raise cancels the slew. This matters because the pre-anchor measurement is one frame at connection start, and on a poor link it can read a second late on a stream with no skew. The window slides so that a sender that recovers is noticed when the audio hold notices it: a hold released over a stale floor would put the picture behind the sound for nothing.
 
-The floor carries the stream's PTS epoch, so a clear, a decoder handover and a timeline reset (PTS repair starting a new timeline) forget it, together with the liveness history. Without a mapping, each frame keeps the fallback due time it was given at intake and the floor applies to that in the same way. The video-only fallback schedules its first frame at arrival, so a stream without audio always carries a delay of exactly one tick.
+The floor carries the stream's PTS epoch, so a clear, a decoder handover, a timeline reset (PTS repair starting a new timeline) and video timestamps jumping back to a new timeline forget it, together with the liveness history. Without a mapping, each frame keeps the fallback due time it was given at intake and the floor applies to that in the same way. The video-only fallback schedules its first frame at arrival, so a stream without audio always carries a delay of exactly one tick.
 
 The log warns when the floor rises, says when it starts to come down, and says once when the playout moving takes the delay to or from zero.
 

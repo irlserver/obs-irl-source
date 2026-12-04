@@ -403,6 +403,7 @@ impl VideoThread {
         drop(frame);
         if let Some(f) = sysmem {
             let pts_ns = f.pts();
+            self.drop_older_timeline(pts_ns);
             self.delay.note_packet(received_ns, pts_ns);
             self.offset_ns = Some(base_ns as i64 - pts_ns);
             let due_ns = self.delay.due_ns(pts_ns, base_ns);
@@ -415,6 +416,23 @@ impl VideoThread {
             };
             self.pacing.push(paced, pts_ns, bytes, due_ns);
         }
+    }
+
+    /// A frame from a timeline behind the queued ones, as when a new sender
+    /// takes over the stream (#46): what is queued belongs to the timeline
+    /// that ended, and would otherwise hold up the new one for as long as the
+    /// old sender had been streaming (see
+    /// [`PacingQueue::drop_older_timeline`]). The floor goes with it, since it
+    /// was sized for the old sender.
+    fn drop_older_timeline(&mut self, pts_ns: i64) {
+        let dropped = self.pacing.drop_older_timeline(pts_ns);
+        if dropped == 0 {
+            return;
+        }
+        irl_info!(
+            "Video timestamps jumped back to a new timeline; dropped {dropped} queued frame(s) of the old one"
+        );
+        self.reset_delay();
     }
 
     /// Re-derive every queued frame's due time from the offset as it stands

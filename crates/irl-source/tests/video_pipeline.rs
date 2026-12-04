@@ -836,6 +836,34 @@ fn anchor_with_margin(shared: &Shared, thread: &mut VideoThread, clock: &Clock) 
     t0
 }
 
+/// A new sender on the same stream starts its timestamps behind the old
+/// sender's. Rescheduled against the new sender's audio, the old sender's
+/// queued frames would come due as far in the future as the jump was long,
+/// and hold up every new frame behind them (#46).
+#[test]
+fn a_new_sender_is_not_held_up_by_the_old_senders_queued_frames() {
+    let shared = shared_with_audio();
+    let (mut thread, recorder, clock) = thread_with(shared.clone());
+    let t0 = anchor_with_margin(&shared, &mut thread, &clock);
+    let now = t0 + 100_000_000;
+    for i in 1..=3 {
+        feed(&mut thread, 10_000_000_000 + i * FRAME as i64, now);
+    }
+
+    // The new sender starts eight and a half seconds back, and audio maps it.
+    publish_mapping(&shared, now + 100_000_000, 1_500_000_000);
+    feed(&mut thread, 1_500_000_000, now);
+    assert_eq!(
+        thread.pacing().len(),
+        1,
+        "only the new sender's frame waits"
+    );
+
+    let shown = recorder.emitted().len();
+    run_at(&mut thread, &clock, now + 100_000_000);
+    assert_eq!(recorder.emitted().len(), shown + 1, "and it shows on time");
+}
+
 fn shared_with_audio() -> Arc<Shared> {
     let shared = shared();
     shared.flags.audio_present.store(true, Relaxed);

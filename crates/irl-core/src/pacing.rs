@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use crate::consts;
+
 /// Decision for the head frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DueVerdict {
@@ -89,6 +91,28 @@ impl<F> PacingQueue<F> {
         if self.entries.len() > self.peak {
             self.peak = self.entries.len();
         }
+    }
+
+    /// Drop every queued frame when a frame stamped `pts_ns` starts a new
+    /// timeline: it lies [`consts::LARGE_GAP_MS`] or more behind the newest
+    /// queued frame. Returns how many frames went.
+    ///
+    /// The queue is first in, first out, which holds only while PTS rises.
+    /// Across a backward jump (a new sender on the same connection, or a
+    /// sender that restarted) the old timeline's frames stay ahead of the new
+    /// one's, and rescheduled against the new timeline's playout offset they
+    /// come due as far in the future as the jump was long. Until then they
+    /// hold up every frame behind them, so the picture freezes for as long as
+    /// the old sender had been streaming. A smaller step back is reordering
+    /// or timestamp wobble, and costs at most that step.
+    pub fn drop_older_timeline(&mut self, pts_ns: i64) -> usize {
+        let Some(newest) = self.entries.back() else {
+            return 0;
+        };
+        if newest.pts_ns - pts_ns < i64::from(consts::LARGE_GAP_MS) * 1_000_000 {
+            return 0;
+        }
+        self.drain().len()
     }
 
     /// Re-derive every due time: `due = map(pts, frame)`. The frame is
@@ -187,7 +211,6 @@ impl<F> PacingQueue<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts;
 
     /// A 1080p NV12 frame's worth of bytes.
     const FRAME_BYTES: usize = 1920 * 1080 * 3 / 2;
@@ -255,6 +278,48 @@ mod tests {
         assert_eq!(q.bytes(), 0);
         assert!(q.is_empty());
         assert_eq!(q.pop(), None);
+    }
+
+    /// A 30fps frame interval.
+    const FRAME_NS: i64 = 33_333_333;
+
+    #[test]
+    fn a_jump_back_to_a_new_timeline_drops_the_old_one() {
+        let mut q = queue();
+        // The first sender, eight seconds in.
+        let old = 8_000_000_000;
+        for i in 0..9 {
+            push(&mut q, frame(old + i * FRAME_NS), 0);
+        }
+
+        assert_eq!(q.drop_older_timeline(1_400_000_000), 9);
+        assert!(q.is_empty());
+        assert_eq!(q.bytes(), 0);
+    }
+
+    #[test]
+    fn a_small_step_back_keeps_the_queue() {
+        let mut q = queue();
+        for i in 0..9 {
+            push(&mut q, frame(10_000_000_000 + i * FRAME_NS), 0);
+        }
+        let newest = 10_000_000_000 + 8 * FRAME_NS;
+        let just_short = newest - i64::from(consts::LARGE_GAP_MS) * 1_000_000 + 1;
+
+        // Reordering, and anything short of the reset threshold.
+        assert_eq!(q.drop_older_timeline(newest - 3 * FRAME_NS), 0);
+        assert_eq!(q.drop_older_timeline(just_short), 0);
+        // Forward, however far: a stall, whose frames still play.
+        assert_eq!(q.drop_older_timeline(newest + 60_000_000_000), 0);
+        assert_eq!(q.len(), 9);
+
+        assert_eq!(q.drop_older_timeline(just_short - 1), 9);
+    }
+
+    #[test]
+    fn an_empty_queue_has_no_timeline_to_drop() {
+        let mut q = queue();
+        assert_eq!(q.drop_older_timeline(0), 0);
     }
 
     #[test]
