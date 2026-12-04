@@ -398,6 +398,27 @@ build_librist() {
 
 	local rist="${src}/librist-${LIBRIST_VERSION}"
 	rm -rf "${rist}/build"
+
+	# librist's MSVC stdatomic shim guards clang-cl's own header with
+	#
+	#     #if defined(__clang__) && __has_include_next(<stdatomic.h>)
+	#
+	# cl does not short-circuit that: it parses __has_include_next( as an
+	# undefined function-like macro, which MSVC 14.52 (Visual Studio 18)
+	# makes error C7780 instead of a warning. clang ships stdatomic.h with
+	# every version, so the __clang__ test alone picks the same branch.
+	if [[ ${host} == windows ]]; then
+		local shim="${rist}/compat/msvc/stdatomic.h"
+		sed -i.bak \
+			's!^#if defined(__clang__) && __has_include_next(<stdatomic.h>)!#if defined(__clang__) /* patched: cl rejects __has_include_next */!' \
+			"${shim}"
+		rm -f "${shim}.bak"
+		if grep -q '^#if .*__has_include_next' "${shim}"; then
+			echo "failed to patch __has_include_next out of ${shim}" >&2
+			exit 1
+		fi
+	fi
+
 	(
 		cd "${rist}"
 		# librist locates mbedTLS with cc.find_library, which searches
