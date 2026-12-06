@@ -413,7 +413,7 @@ build_librist() {
 			's!^#if defined(__clang__) && __has_include_next(<stdatomic.h>)!#if defined(__clang__) /* patched: cl rejects __has_include_next */!' \
 			"${shim}"
 		rm -f "${shim}.bak"
-		if grep -q '^#if .*__has_include_next' "${shim}"; then
+		if grep -q '__has_include_next(' "${shim}"; then
 			echo "failed to patch __has_include_next out of ${shim}" >&2
 			exit 1
 		fi
