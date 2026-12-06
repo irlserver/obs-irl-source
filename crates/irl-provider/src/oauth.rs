@@ -1,11 +1,12 @@
-//! OAuth 2.0 authorization code with PKCE (RFC 7636), refresh, revocation
-//! (RFC 7009) and dynamic client registration (RFC 7591).
-//!
-//! The plugin is a public client: there is no secret to keep, and PKCE is what
-//! stops another process on the machine from redeeming a code it intercepted
-//! on the loopback redirect.
+//! OAuth 2.0 + PKCE, loopback redirect handoff (RFC 8252), and browser launch.
 
-use std::fmt;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::ops::RangeInclusive;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,69 +14,102 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 
-use crate::api;
+use crate::protocol;
 
-pub const CLIENT_NAME: &str = "OBS IRL Source";
+const CLIENT_NAME: &str = "OBS IRL Source";
+const PORTS: RangeInclusive<u16> = 47420..=47429;
+const SIGN_IN_TIMEOUT: Duration = Duration::from_mins(2);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pkce {
+const RESPONSE_OK: &str = "<!doctype html><meta charset=utf-8><title>Signed in</title>\
+<script>history.replaceState(null,'','/callback')</script>\
+<body style=\"font:16px system-ui;padding:3rem;text-align:center\">\
+<h1>Signed in</h1><p>You can close this tab and go back to OBS.</p>";
+
+const RESPONSE_BAD: &str = "<!doctype html><meta charset=utf-8><title>Sign-in failed</title>\
+<body style=\"font:16px system-ui;padding:3rem;text-align:center\">\
+<h1>Sign-in failed</h1><p>Start the sign-in again from OBS.</p>";
+
+pub(crate) struct Pkce {
     pub verifier: String,
     pub challenge: String,
 }
 
-/// 32 random bytes, base64url: a 43 character verifier, the RFC's minimum.
-#[must_use]
-pub fn new_pkce() -> Pkce {
-    let verifier = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
-    let challenge = challenge_for(&verifier);
-    Pkce {
-        verifier,
-        challenge,
-    }
-}
-
-/// `BASE64URL(SHA256(verifier))`, RFC 7636 section 4.2.
-#[must_use]
-pub fn challenge_for(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()))
-}
-
-/// 128 bits, hex. Only ever compared for equality.
-#[must_use]
-pub fn nonce() -> String {
-    random_bytes::<16>()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn random_bytes<const N: usize>() -> [u8; N] {
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut out = [0u8; N];
-    // The OS CSPRNG failing to produce 32 bytes is not a condition the plugin
-    // can do anything about; a sign-in without a random verifier must not
-    // start.
     SystemRandom::new()
         .fill(&mut out)
-        .expect("the system random source is unavailable");
-    out
+        .map_err(|_| "the system random source is unavailable".to_owned())?;
+    Ok(out)
 }
 
-/// RFC 3986 unreserved characters pass; everything else is `%XX`.
-#[must_use]
-pub fn percent_encode(s: &str) -> String {
+pub(crate) fn new_pkce() -> Result<Pkce, String> {
+    let verifier = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+    let challenge = URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
+    Ok(Pkce {
+        verifier,
+        challenge,
+    })
+}
+
+pub(crate) fn nonce() -> Result<String, String> {
+    let bytes = random_bytes::<16>()?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 out.push(b as char);
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
 }
 
-pub struct AuthorizeRequest<'a> {
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn all_redirect_uris() -> Vec<String> {
+    PORTS
+        .map(|p| format!("http://127.0.0.1:{p}/callback"))
+        .collect()
+}
+
+pub(crate) struct AuthorizeRequest<'a> {
     pub endpoint: &'a str,
     pub client_id: &'a str,
     pub redirect_uri: &'a str,
@@ -85,10 +119,7 @@ pub struct AuthorizeRequest<'a> {
 }
 
 impl AuthorizeRequest<'_> {
-    /// The URL the browser is opened at. Appends to an endpoint that may
-    /// already carry a query string.
-    #[must_use]
-    pub fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         let sep = if self.endpoint.contains('?') {
             '&'
         } else {
@@ -112,27 +143,21 @@ impl AuthorizeRequest<'_> {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct Tokens {
+pub(crate) struct Tokens {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
 }
 
 #[derive(Debug)]
-pub enum OAuthError {
+pub(crate) enum OAuthError {
     Http(String),
-    /// The server answered with an OAuth error body. `invalid_grant` on a
-    /// refresh means the session is gone.
-    Rejected {
-        error: String,
-        description: String,
-    },
+    Rejected { error: String, description: String },
     Json(String),
 }
 
 impl OAuthError {
-    #[must_use]
-    pub fn is_invalid_grant(&self) -> bool {
+    pub(crate) fn is_invalid_grant(&self) -> bool {
         matches!(self, Self::Rejected { error, .. } if error == "invalid_grant")
     }
 }
@@ -140,8 +165,8 @@ impl OAuthError {
 impl fmt::Display for OAuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Http(e) => write!(f, "{e}"),
-            Self::Rejected { error, description } if description.is_empty() => write!(f, "{error}"),
+            Self::Http(e) => f.write_str(e),
+            Self::Rejected { error, description } if description.is_empty() => f.write_str(error),
             Self::Rejected { error, description } => write!(f, "{error}: {description}"),
             Self::Json(e) => write!(f, "malformed token response: {e}"),
         }
@@ -149,13 +174,13 @@ impl fmt::Display for OAuthError {
 }
 
 fn token_request(token_endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens, OAuthError> {
-    let mut response = api::agent()
+    let mut response = protocol::agent()
         .post(token_endpoint)
         .header("Accept", "application/json")
         .send_form(form.iter().copied())
         .map_err(|e| OAuthError::Http(e.to_string()))?;
     if response.status().as_u16() != 200 {
-        let (error, description) = api::read_oauth_error(&mut response);
+        let (error, description) = protocol::read_oauth_error(&mut response);
         return Err(OAuthError::Rejected { error, description });
     }
     response
@@ -198,10 +223,8 @@ pub(crate) fn refresh(
     )
 }
 
-/// Best effort: the local state is deleted whether or not this reaches the
-/// server.
 pub(crate) fn revoke(revocation_endpoint: &str, client_id: &str, token: &str) {
-    let _ = api::agent().post(revocation_endpoint).send_form([
+    let _ = protocol::agent().post(revocation_endpoint).send_form([
         ("token", token),
         ("token_type_hint", "refresh_token"),
         ("client_id", client_id),
@@ -223,14 +246,13 @@ struct Registered {
     client_id: String,
 }
 
-/// RFC 7591, for a provider whose document carries no `client_id`.
 pub(crate) fn register_client(
-    registration_endpoint: &str,
+    endpoint: &str,
     redirect_uris: &[String],
     scope: &str,
 ) -> Result<String, OAuthError> {
-    let mut response = api::agent()
-        .post(registration_endpoint)
+    let mut response = protocol::agent()
+        .post(endpoint)
         .header("Accept", "application/json")
         .send_json(Registration {
             client_name: CLIENT_NAME,
@@ -241,16 +263,202 @@ pub(crate) fn register_client(
             scope,
         })
         .map_err(|e| OAuthError::Http(e.to_string()))?;
-    match response.status().as_u16() {
-        200 | 201 => {}
-        _ => {
-            let (error, description) = api::read_oauth_error(&mut response);
-            return Err(OAuthError::Rejected { error, description });
-        }
+    if !matches!(response.status().as_u16(), 200 | 201) {
+        let (error, description) = protocol::read_oauth_error(&mut response);
+        return Err(OAuthError::Rejected { error, description });
     }
-    let registered: Registered = response
+    let reg: Registered = response
         .body_mut()
         .read_json()
         .map_err(|e| OAuthError::Json(e.to_string()))?;
-    Ok(registered.client_id)
+    Ok(reg.client_id)
+}
+
+// ── Loopback handoff ──
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Code(String),
+    Denied(String),
+    TimedOut,
+}
+
+fn parse_query(request_line: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(query) = request_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.split_once('?'))
+        .map(|(_, q)| q)
+    else {
+        return out;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            out.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    out
+}
+
+fn classify(params: &HashMap<String, String>, state: &str) -> Option<Outcome> {
+    if params.get("state").is_none_or(|s| s != state) {
+        return None;
+    }
+    if let Some(err) = params.get("error") {
+        return Some(Outcome::Denied(err.clone()));
+    }
+    params
+        .get("code")
+        .filter(|c| !c.is_empty())
+        .map(|c| Outcome::Code(c.clone()))
+}
+
+pub(crate) struct Handoff {
+    listener: TcpListener,
+    state: String,
+}
+
+impl Handoff {
+    pub(crate) fn bind(state: String) -> std::io::Result<Self> {
+        let mut last = None;
+        for port in PORTS {
+            match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+                Ok(listener) => {
+                    listener.set_nonblocking(true)?;
+                    return Ok(Self { listener, state });
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no loopback port to bind")))
+    }
+
+    pub(crate) fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub(crate) fn redirect_uri(&self) -> String {
+        let port = self.listener.local_addr().map_or(0, |a| a.port());
+        format!("http://127.0.0.1:{port}/callback")
+    }
+
+    pub(crate) fn wait(&self) -> Outcome {
+        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        while Instant::now() < deadline {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Some(outcome) = self.serve(stream) {
+                        return outcome;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => return Outcome::TimedOut,
+            }
+        }
+        Outcome::TimedOut
+    }
+
+    fn serve(&self, mut stream: TcpStream) -> Option<Outcome> {
+        stream.set_nonblocking(false).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+
+        let mut buf = [0u8; 8192];
+        let read = stream.read(&mut buf).ok()?;
+        let request = String::from_utf8_lossy(&buf[..read]);
+        let line = request.lines().next().unwrap_or_default();
+        let outcome = classify(&parse_query(line), &self.state);
+
+        let body = if matches!(outcome, Some(Outcome::Code(_))) {
+            RESPONSE_OK
+        } else {
+            RESPONSE_BAD
+        };
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        let _ = stream.flush();
+        outcome
+    }
+}
+
+// ── System browser launch ──
+
+pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
+    if url
+        .chars()
+        .any(|c| c == '"' || c == '\'' || c.is_whitespace() || c.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a URL containing a quote, whitespace or a control character",
+        ));
+    }
+    let mut command = platform_browser_cmd(url);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn platform_browser_cmd(url: &str) -> Command {
+    let mut c = Command::new("open");
+    c.arg(url);
+    c
+}
+
+#[cfg(windows)]
+fn platform_browser_cmd(url: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = Command::new("rundll32");
+    c.args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_browser_cmd(url: &str) -> Command {
+    let mut c = Command::new("xdg-open");
+    c.arg(url);
+    c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_nonce_and_percent_coding() {
+        let pkce = new_pkce().unwrap();
+        assert_eq!(pkce.verifier.len(), 43);
+        assert_eq!(nonce().unwrap().len(), 32);
+        assert_eq!(percent_encode("a b+c/d"), "a%20b%2Bc%2Fd");
+        assert_eq!(percent_decode("a%20b+c%2Fd"), "a b+c/d");
+    }
+
+    #[test]
+    fn query_classification_checks_state() {
+        let q = parse_query("GET /callback?code=abc%2B1&state=s1 HTTP/1.1");
+        assert_eq!(classify(&q, "s1"), Some(Outcome::Code("abc+1".into())));
+        assert_eq!(classify(&q, "other"), None);
+        let denied = parse_query("GET /callback?error=access_denied&state=s1 HTTP/1.1");
+        assert_eq!(
+            classify(&denied, "s1"),
+            Some(Outcome::Denied("access_denied".into()))
+        );
+    }
 }

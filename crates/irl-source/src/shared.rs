@@ -1,23 +1,9 @@
-//! State shared between the OBS thread and the three worker threads for one
-//! run of the receiver (`start_receiver` … `stop_receiver`).
+//! Per-run shared state between the OBS thread and the three worker threads.
 //!
-//! Ownership map:
-//! - OBS thread only (`source.rs`): `fit_pending`, `media_stopped`,
-//!   `close_when_inactive`, the authoritative `Config`, the thread handles.
-//! - [`Shared`]: built fresh at every `start_receiver`, so per-run state
-//!   starts zeroed; what has to survive a restart lives in [`LifetimeStats`].
-//! - [`AudioState`] under `Shared::audio_state`. The audio pump locks it
-//!   **once** per `pump_once` and passes `&mut` down; nothing below may lock
-//!   it again.
-//! - `Shared::audio_buf`: the jitter buffer under its own lock. Lock order:
-//!   `audio_state` → `audio_buf` → `hot.watermarks`. `video.q` is never held
-//!   together with any of them.
-//! - [`ConnStats`] / [`LifetimeStats`]: counters as relaxed atomics, readable
-//!   from any thread without a lock.
-//! - Receiver-thread-owned, video-thread-owned and audio-thread-owned state
-//!   are plain structs inside those threads (`receiver/mod.rs`,
-//!   `video/thread.rs`, `audio/pump.rs`); they are not in this file.
+//! Lock order: `obs_state` → `audio_state` → `audio_buf` → `hot.target`.
+//! `video.q` is never held together with any of them.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{
@@ -27,14 +13,12 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use irl_core::arrival::ArrivalFloor;
 use irl_core::{
-    AudioBuffer, AudioBursts, AudioHold, DrainWatch, HwDecode, LastSample, OutputClock,
-    PlayoutMapping, SpeedCarry, SpeedTrim, Watermarks,
+    ArrivalFloor, AudioBuffer, AudioBursts, AudioHold, DrainWatch, HwDecode, LastSample,
+    OutputClock, PlayoutMapping, SpeedCarry, SpeedTrim, WaitGate, Watermarks, consts,
 };
 
-/// Settings latched when the stream opens; changing any of them forces a
-/// restart (`Config::requires_restart`).
+/// Settings latched at stream open; changing any forces a restart.
 #[derive(Debug, Clone)]
 pub struct StreamConfig {
     pub url: CString,
@@ -43,150 +27,182 @@ pub struct StreamConfig {
     pub low_latency_audio: bool,
 }
 
-/// Settings swapped in place while the workers run (`Config::apply_hot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveSpeed {
+    Off,
+    On,
+}
+
+impl From<bool> for AdaptiveSpeed {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
+impl AdaptiveSpeed {
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeGate {
+    Off,
+    Wait,
+}
+
+impl From<bool> for KeyframeGate {
+    fn from(wait: bool) -> Self {
+        if wait { Self::Wait } else { Self::Off }
+    }
+}
+
+impl KeyframeGate {
+    #[must_use]
+    pub const fn is_wait(self) -> bool {
+        matches!(self, Self::Wait)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectAction {
+    Keep,
+    Clear,
+}
+
+impl From<bool> for DisconnectAction {
+    fn from(clear: bool) -> Self {
+        if clear { Self::Clear } else { Self::Keep }
+    }
+}
+
+impl DisconnectAction {
+    #[must_use]
+    pub const fn clears(self) -> bool {
+        matches!(self, Self::Clear)
+    }
+}
+
+/// Plain snapshot of live-swappable settings.
+#[derive(Debug, Clone, Copy)]
+pub struct HotValues {
+    pub reconnect_delay_s: i32,
+    pub adaptive_speed: AdaptiveSpeed,
+    pub catchup_percent: i32,
+    pub wait_for_keyframe: KeyframeGate,
+    pub clear_on_disconnect: DisconnectAction,
+    pub watermarks: Watermarks,
+}
+
+/// User-configured Target Buffer paired with the effective published watermarks
+/// (which include any folded audio hold in buffered mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferTarget {
+    pub user_ms: i32,
+    pub effective: Watermarks,
+}
+
+/// Live-swappable settings (`Config::apply_hot`).
 pub struct HotConfig {
     pub reconnect_delay_s: AtomicI32,
     pub adaptive_speed: AtomicBool,
-    /// Percent above native rate the drain may reach (Catch-Up Speed).
     pub catchup_percent: AtomicI32,
     pub wait_for_keyframe: AtomicBool,
     pub clear_on_disconnect: AtomicBool,
-    /// The three watermarks publish together, after `AudioBuffer::resize`
-    /// succeeded; three separate atomics could be read torn mid-resize.
-    pub watermarks: Mutex<Watermarks>,
+    pub target: Mutex<BufferTarget>,
 }
 
 impl HotConfig {
-    /// Swap in the atomic hot values. The watermarks are not among them: they
-    /// publish only once the ring has grown (`config::publish_watermarks`).
     pub fn store(&self, hot: &HotValues) {
         self.reconnect_delay_s.store(hot.reconnect_delay_s, Relaxed);
-        self.adaptive_speed.store(hot.adaptive_speed, Relaxed);
+        self.adaptive_speed
+            .store(hot.adaptive_speed.is_on(), Relaxed);
         self.catchup_percent.store(hot.catchup_percent, Relaxed);
-        self.wait_for_keyframe.store(hot.wait_for_keyframe, Relaxed);
+        self.wait_for_keyframe
+            .store(hot.wait_for_keyframe.is_wait(), Relaxed);
         self.clear_on_disconnect
-            .store(hot.clear_on_disconnect, Relaxed);
+            .store(hot.clear_on_disconnect.clears(), Relaxed);
     }
 
+    #[must_use]
     pub fn watermarks(&self) -> Watermarks {
-        *self.watermarks.lock()
+        self.target.lock().effective
     }
 
-    /// The drain ceiling this cycle. Derived per read rather than cached: the
-    /// slider applies live, and every consumer of it inside one controller
-    /// cycle has to see the same value.
+    #[must_use]
+    pub fn user_target_ms(&self) -> i32 {
+        self.target.lock().user_ms
+    }
+
+    #[must_use]
     pub fn max_speed(&self) -> f32 {
         irl_core::catchup_speed_max(self.catchup_percent.load(Relaxed))
     }
 }
 
-/// The video-decode flags the audio path also touches. `first_keyframe` gates
-/// audio intake as well as video output, and the receiver clears `corrupted`
-/// when PTS repair resets the timeline. The rest of video decode state is the
-/// video thread's own.
+/// Cross-thread video decode flags.
 #[derive(Default)]
 pub struct VideoFlags {
     pub first_keyframe: AtomicBool,
-    pub corrupted: AtomicBool,
-    /// An audio PTS reset broke the timeline, so the video thread's
-    /// frame-interval estimate and decoder-error bookkeeping no longer describe
-    /// this stream. Set by the receiver, consumed by the video thread.
     pub timeline_reset: AtomicBool,
 }
 
 /// Run-level flags.
 pub struct RunFlags {
-    /// An `Arc` because the FFmpeg interrupt watch shares it, so a stop
-    /// request reaches a receiver blocked inside `av_read_frame`.
     pub thread_active: Arc<AtomicBool>,
     pub reconnecting: AtomicBool,
-    /// "This connection carries audio", mirrored for the video thread, which
-    /// must not touch the receiver's `audio_stream_idx`.
     pub audio_present: AtomicBool,
-    /// "This connection carries video", for the audio pump, which waits for a
-    /// skew reading before it primes (`audio::hold::prime_may_wait`).
     pub video_present: AtomicBool,
 }
 
-/// Audio timing state that is not a counter, under `Shared::audio_state`.
+/// Audio fade / cut transition state machine (mutually exclusive transitions).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFade {
+    #[default]
+    None,
+    /// New connection: start a full `FADE_DURATION_MS` fade-in ramp.
+    StartRampIn,
+    /// Mid-ramp across chunks.
+    RampIn { remaining: u32 },
+    /// Short post-concealment / post-cut / post-stall fade-in.
+    ShortIn,
+    /// Low-latency backlog cut: fade this chunk out, cut on the next cycle.
+    LowLatencyCutOut,
+}
+
+/// Audio timing state under `Shared::audio_state`.
 #[derive(Debug, Default)]
 pub struct AudioState {
     pub clock: OutputClock,
-
-    /// Where the audio the pump hands OBS plays, which video is scheduled
-    /// through. Other threads read it through [`Self::playout_mapping`].
     pub mapping: PlayoutMapping,
-
-    // Concealment.
     pub out_last: LastSample,
-    pub conceal_fade_pending: bool,
-
-    // Fade-in / warm-up.
-    pub fade_in_pending: bool,
-    pub fade_in_frames_remaining: i32,
+    pub fade: AudioFade,
     pub startup_warmup_remaining_ms: i32,
-
-    /// Decoded samples per frame (AAC 1024, Opus 960): the output chunk size.
     pub decoded_frame_samples: i32,
-
-    /// Stream PTS of the newest decoded audio (ns).
-    pub latest_audio_stream_pts_ns: i64,
-
-    /// Underrun recovery hold (FFmpeg µs domain).
-    pub recovery_until_us: u64,
+    pub latest_audio_stream_pts_ns: Option<i64>,
+    pub recovery_until_us: Option<u64>,
     pub drain: DrainWatch,
-
-    /// The speed controller's integral term. Written only by the audio
-    /// thread, but it lives here because its lifetime is not the pump's: it
-    /// survives a decoder flush (`reset_audio_timing_state`) and is cleared by
-    /// a stream reset (`reset_stream_timing_state`), and both of those are
-    /// called from the receiver thread.
     pub speed_trim: SpeedTrim,
-    /// Fractional output-sample debt carried between chunks, cleared by
-    /// `reset_audio_timing_state` for the same reason.
     pub speed_carry: SpeedCarry,
-    /// Set at priming: the next read is sized to put the target on the
-    /// buffer's residual grid instead of leaving the loop to straddle it. See
-    /// [`irl_core::timing::aligning_read_frames`].
     pub align_read_pending: bool,
-    /// Low-latency mode: the chunk just emitted faded out ahead of a backlog
-    /// cut, and the next read makes the cut.
-    pub low_latency_cut_pending: bool,
-
-    /// The audio hold (`irl_core::audio_hold`, wired in by `audio::hold`):
-    /// the skew readings, taken by the receiver as it reads each video packet.
     pub hold: AudioHold,
-    /// Whether video read now is live rather than a relay's replay catching
-    /// up, which would read as skew.
     pub hold_live: ArrivalFloor,
-    /// The burst readings, taken by the receiver as it decodes each audio
-    /// frame.
     pub bursts: AudioBursts,
-    /// The hold the skew readings ask for, in ms.
     pub hold_skew_ms: i32,
-    /// The hold the burst readings ask for, in ms.
     pub hold_bursts_ms: i32,
-    /// The hold in force, in ms: the larger of the two, as far as Target
-    /// Buffer leaves room. Outside low-latency mode it is folded into the
-    /// published watermarks: their target is Target Buffer plus this.
     pub hold_ms: i32,
-    /// When the pump first waited on a skew reading to prime; zero while it
-    /// has not.
-    pub hold_wait_since_ns: u64,
-    /// The pump may prime as far as the hold is concerned: a reading was
-    /// taken, or the wait for one ran out.
-    pub hold_wait_done: bool,
+    pub hold_wait: WaitGate,
 }
 
 impl AudioState {
-    /// A copy of the playout mapping, so a reader on another thread holds
-    /// `audio_state` only for the copy.
+    #[must_use]
     pub fn playout_mapping(&self) -> PlayoutMapping {
         self.mapping
     }
 }
 
-/// Per-connection counters: zeroed with every new `Shared`.
+/// Per-connection counters (zeroed with every new `Shared`).
 #[derive(Default)]
 pub struct ConnStats {
     pub total_audio_frames: AtomicU64,
@@ -194,34 +210,20 @@ pub struct ConnStats {
     pub pts_max_gap_ms: AtomicI32,
     pub audio_underruns: AtomicU64,
     pub audio_output_restarts: AtomicU64,
-    /// Chunks dropped from the jitter buffer after playback primed, which only
-    /// the low-latency backlog cap does. Not a stat: it is how the network
-    /// simulation holds buffered mode to "audible audio is never skipped".
     pub audible_skipped_chunks: AtomicU64,
-    /// HEVC frames held back for a missing reference, for the line that
-    /// reports the hold ending.
     pub video_corrupt_held: AtomicU64,
-    /// `f32::to_bits` of the smoothed playback speed.
     pub current_speed_bits: AtomicU32,
-    /// The video delay the video thread's schedule carries (its floor less
-    /// the audio playout offset), republished every cycle for the stats.
     pub video_delay_ns: AtomicU64,
-    /// Mirror of `AudioState::hold_ms`, for the stats and the video thread.
     pub audio_hold_ms: AtomicI32,
-    /// PTS of the newest video packet the receiver pushed, for `av_skew_ms`.
-    /// Taken at arrival: the decoded-frame PTS trails it by however long the
-    /// packet waited for its due time, which is not the sender's doing.
     pub video_arrival_pts_ns: AtomicI64,
-    /// EMA of decoded PTS deltas, for the frame rate the stats line reports.
     pub video_frame_interval_ns: AtomicI64,
-    /// Mirror of the video thread's fallback anchor, for `media_get_state`
-    /// and for the receiver to request a re-anchor by clearing it.
     pub video_ts_init: AtomicBool,
     pub last_video_width: AtomicI32,
     pub last_video_height: AtomicI32,
 }
 
 impl ConnStats {
+    #[must_use]
     pub fn current_speed(&self) -> f32 {
         let bits = self.current_speed_bits.load(Relaxed);
         if bits == 0 { 1.0 } else { f32::from_bits(bits) }
@@ -232,11 +234,10 @@ impl ConnStats {
     }
 }
 
-/// Counters cumulative for the source's life, carried across runs.
+/// Cumulative counters carried across runs.
 #[derive(Default)]
 pub struct LifetimeStats {
     pub video_queue_drops: AtomicU64,
-    /// Peak packets queued for decode.
     pub video_queue_peak: AtomicI32,
     pub pacing_now: AtomicI32,
     pub pacing_peak: AtomicI32,
@@ -248,70 +249,44 @@ pub struct LifetimeStats {
     pub audio_pkt_dropped: AtomicU64,
 }
 
-/// The receiver → video queue: **compressed packets**, not decoded frames.
-///
-/// This is where video's share of the configured latency is held. Held as
-/// decoded frames it would not scale (8s of 4K60 is ~6GB; the same 8s of
-/// packets is ~20MB), so the video thread decodes each packet just before it
-/// is due and keeps only [`irl_core::consts::VIDEO_DECODE_LEAD_MS`] of
-/// decoded frames alive. Decode cannot live on the receiver thread either:
-/// during a network stall it is blocked in `av_read_frame`, which is exactly
-/// when video must keep draining the buffer it has.
-///
-/// Bounded by media duration and bytes. Overflow drops from the front, which
-/// costs artifacts until the next keyframe; the receiver's read backpressure
-/// stops ingest long before this fills.
-#[derive(Default)]
-pub struct VideoChannel {
-    q: Mutex<VideoQueue>,
-    cv: Condvar,
-}
-
-/// A packet waiting to be decoded, with everything the queue needs to bound
-/// itself. `pts_ns` is approximate: it only feeds the span bound, and output
-/// timing comes from the decoded frame's own PTS.
+/// Compressed packet queued for the video thread.
 pub struct TimedPacket {
     pub packet: ffmpeg::Packet,
     pub pts_ns: i64,
     pub bytes: usize,
-    /// OBS clock when the receiver queued it. The frames it decodes into can
-    /// be in hand no earlier, so this is where their arrival margin is
-    /// measured from (`irl_core::video_delay`).
     pub received_ns: u64,
 }
 
-/// What the receiver sends the video thread, in order.
+/// Ordered messages from receiver → video thread.
 pub enum VideoMsg {
-    /// A new connection's decoder. Ordering matters: packets after this one
-    /// belong to it, and packets before it to the decoder it replaces.
     Decoder(Box<VideoDecoder>),
     Packet(TimedPacket),
 }
 
-/// A video decoder handed from the receiver (which opens the stream) to the
-/// video thread (which owns it from then on).
 pub struct VideoDecoder {
     pub ctx: ffmpeg::CodecContext,
     pub time_base: ffmpeg::Rational,
     pub codec_id: ffmpeg::AVCodecID,
 }
 
-#[derive(Default)]
-struct VideoQueue {
-    msgs: std::collections::VecDeque<VideoMsg>,
-    packets: usize,
-    bytes: usize,
-    /// Set by the receiver when a connection ends; the video thread closes it
-    /// out. See [`VideoChannel::end_connection`].
-    end_pending: Option<ConnectionEnd>,
-}
-
-/// A connection the receiver lost, for the video thread to close out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionEnd {
-    /// Blank the source (Show Nothing When the Stream Ends) rather than leave
-    /// the last frame on screen.
     pub clear: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoQueueStats {
+    pub packets: usize,
+    pub bytes: usize,
+    pub span_ns: i64,
+}
+
+#[derive(Default)]
+struct VideoQueue {
+    msgs: VecDeque<VideoMsg>,
+    packets: usize,
+    bytes: usize,
+    end_pending: Option<ConnectionEnd>,
 }
 
 impl VideoQueue {
@@ -322,49 +297,52 @@ impl VideoQueue {
     }
 
     fn has_work(&self, has_room: bool) -> bool {
-        self.end_pending.is_some() || (has_room && !self.msgs.is_empty())
+        self.end_pending.is_some()
+            || matches!(self.msgs.front(), Some(VideoMsg::Decoder(_)))
+            || (has_room && !self.msgs.is_empty())
     }
 
-    /// Media time between the oldest and newest queued packet.
+    /// O(1) in steady state (scans from each end past any rare decoder msg).
     fn span_ns(&self) -> i64 {
-        let mut first = None;
-        let mut last = None;
-        for msg in &self.msgs {
-            if let VideoMsg::Packet(p) = msg {
-                first.get_or_insert(p.pts_ns);
-                last = Some(p.pts_ns);
-            }
-        }
-        match (first, last) {
+        let pts_of = |msg: &VideoMsg| match msg {
+            VideoMsg::Packet(p) => Some(p.pts_ns),
+            VideoMsg::Decoder(_) => None,
+        };
+        match (
+            self.msgs.iter().find_map(pts_of),
+            self.msgs.iter().rev().find_map(pts_of),
+        ) {
             (Some(a), Some(b)) => (b - a).max(0),
             _ => 0,
         }
     }
 }
 
+/// Compressed video packet channel between receiver and video threads.
+#[derive(Default)]
+pub struct VideoChannel {
+    q: Mutex<VideoQueue>,
+    cv: Condvar,
+}
+
 impl VideoChannel {
-    /// Receiver thread: hand the video thread the decoder for a new
-    /// connection.
     pub fn install_decoder(&self, decoder: VideoDecoder) {
-        let mut q = self.q.lock();
-        q.msgs.push_back(VideoMsg::Decoder(Box::new(decoder)));
-        drop(q);
+        self.q
+            .lock()
+            .msgs
+            .push_back(VideoMsg::Decoder(Box::new(decoder)));
         self.cv.notify_one();
     }
 
-    /// Receiver thread: enqueue a packet, dropping the oldest if a bound is
-    /// exceeded.
     pub fn push_packet(&self, packet: TimedPacket, lifetime: &LifetimeStats) {
         let mut q = self.q.lock();
         q.bytes += packet.bytes;
         q.packets += 1;
         q.msgs.push_back(VideoMsg::Packet(packet));
 
-        while q.bytes > irl_core::consts::VIDEO_PACKET_QUEUE_MAX_BYTES
-            || q.span_ns() > irl_core::consts::VIDEO_PACKET_QUEUE_MAX_MS * 1_000_000
+        while q.bytes > consts::VIDEO_PACKET_QUEUE_MAX_BYTES
+            || q.span_ns() > consts::VIDEO_PACKET_QUEUE_MAX_MS * 1_000_000
         {
-            // Dropping a packet costs artifacts until the next keyframe, so
-            // this is a last resort the read backpressure should prevent.
             let Some(dropped) = q.msgs.pop_front() else {
                 break;
             };
@@ -374,7 +352,6 @@ impl VideoChannel {
                 lifetime.video_queue_drops.fetch_add(1, Relaxed);
             }
         }
-
         lifetime
             .video_queue_peak
             .fetch_max(q.packets as i32, Relaxed);
@@ -382,15 +359,6 @@ impl VideoChannel {
         self.cv.notify_one();
     }
 
-    /// Receiver thread, on disconnect: drop everything queued and hand the
-    /// video thread the end of the connection.
-    ///
-    /// The video thread, not the receiver, resets what it writes per
-    /// connection (the frame count, the fallback anchor, the frame on screen),
-    /// because it may be mid-decode on a packet of the connection that just
-    /// ended. A frame it finishes after a reset made here would count as the
-    /// next connection's first and anchor its clock, so the source would read
-    /// as playing with nothing connected.
     pub fn end_connection(&self, end: ConnectionEnd) {
         let mut q = self.q.lock();
         q.clear();
@@ -399,20 +367,22 @@ impl VideoChannel {
         self.cv.notify_one();
     }
 
-    /// Video thread: take the end of the connection, if one is pending.
+    #[must_use]
     pub fn take_end(&self) -> Option<ConnectionEnd> {
         self.q.lock().end_pending.take()
     }
 
-    /// Whether the next message is a decoder handover, which the video thread
-    /// takes regardless of pacing room.
-    pub fn next_is_decoder(&self) -> bool {
-        matches!(self.q.lock().msgs.front(), Some(VideoMsg::Decoder(_)))
-    }
-
-    /// Video thread: take the next message.
-    pub fn pop(&self) -> Option<VideoMsg> {
+    /// Pop a decoder handover unconditionally, or a packet when `has_room`.
+    #[must_use]
+    pub fn pop_for_decode(&self, has_room: bool) -> Option<VideoMsg> {
         let mut q = self.q.lock();
+        let take = match q.msgs.front()? {
+            VideoMsg::Decoder(_) => true,
+            VideoMsg::Packet(_) => has_room,
+        };
+        if !take {
+            return None;
+        }
         let msg = q.msgs.pop_front()?;
         if let VideoMsg::Packet(p) = &msg {
             q.bytes -= p.bytes;
@@ -421,39 +391,31 @@ impl VideoChannel {
         Some(msg)
     }
 
-    /// Packets queued for decode.
-    pub fn len(&self) -> usize {
-        self.q.lock().packets
+    #[must_use]
+    pub fn pop(&self) -> Option<VideoMsg> {
+        self.pop_for_decode(true)
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.q.lock().packets == 0
     }
 
-    /// Bytes of compressed video queued.
-    pub fn bytes(&self) -> usize {
-        self.q.lock().bytes
+    #[must_use]
+    pub fn stats(&self) -> VideoQueueStats {
+        let q = self.q.lock();
+        VideoQueueStats {
+            packets: q.packets,
+            bytes: q.bytes,
+            span_ns: q.span_ns(),
+        }
     }
 
-    /// Media duration queued for decode: the latency actually being held.
-    pub fn span_ns(&self) -> i64 {
-        self.q.lock().span_ns()
-    }
-
-    /// Whether the video thread has something to do right now.
-    ///
-    /// A queued packet is only work if there is somewhere to put what it
-    /// decodes (`has_room` is the pacing queue's). Counting any queued message
-    /// as work would spin the thread at full CPU whenever the pacing queue
-    /// sits at its decode lead, which is the normal steady state.
+    #[must_use]
     pub fn has_work(&self, has_room: bool) -> bool {
         self.q.lock().has_work(has_room)
     }
 
-    /// Video thread pacing sleep: returns as soon as there is work, or the run
-    /// is stopping, or `timeout` elapses. The predicate is re-checked under the
-    /// lock. Spurious wakeups are allowed; callers re-derive due times from the
-    /// OBS clock every cycle.
     pub fn wait(&self, timeout: Duration, has_room: bool, active: &AtomicBool) {
         let mut q = self.q.lock();
         if !q.has_work(has_room) && active.load(Relaxed) {
@@ -461,12 +423,10 @@ impl VideoChannel {
         }
     }
 
-    /// Stop path: wake the sleeper.
     pub fn wake_all(&self) {
         self.cv.notify_all();
     }
 
-    /// Receiver stop: drain everything.
     pub fn drain(&self) {
         self.q.lock().clear();
     }
@@ -479,11 +439,8 @@ pub struct Shared {
     pub hot: HotConfig,
     pub flags: RunFlags,
     pub audio_state: Mutex<AudioState>,
-    /// The jitter buffer. `None` until the first audio frame configures it.
-    /// Lock order: `audio_state` before this.
     pub audio_buf: Mutex<Option<AudioBuffer>>,
     pub video: VideoChannel,
-    /// Video-decode state the audio path also reads or clears.
     pub video_flags: VideoFlags,
     pub conn: ConnStats,
     pub lifetime: Arc<LifetimeStats>,
@@ -491,8 +448,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// Build the state for a fresh run. `hot` carries the current hot values
-    /// (the OBS thread's authoritative config); `lifetime` survives runs.
+    #[must_use]
     pub fn new(
         source: obs::SourceHandle,
         cfg: StreamConfig,
@@ -500,14 +456,12 @@ impl Shared {
         lifetime: Arc<LifetimeStats>,
     ) -> Arc<Self> {
         let thread_active = Arc::new(AtomicBool::new(false));
-        let interrupt = ffmpeg::InterruptWatch::new(
-            thread_active.clone(),
-            irl_core::consts::IO_STALL_TIMEOUT_US,
-        );
+        let interrupt =
+            ffmpeg::InterruptWatch::new(thread_active.clone(), consts::IO_STALL_TIMEOUT_US);
         Arc::new(Self {
             source,
             audio_state: Mutex::new(AudioState {
-                startup_warmup_remaining_ms: irl_core::consts::STARTUP_AUDIO_WARMUP_MS,
+                startup_warmup_remaining_ms: consts::STARTUP_AUDIO_WARMUP_MS,
                 ..AudioState::default()
             }),
             audio_buf: Mutex::new(None),
@@ -518,11 +472,14 @@ impl Shared {
             interrupt,
             hot: HotConfig {
                 reconnect_delay_s: AtomicI32::new(hot.reconnect_delay_s),
-                adaptive_speed: AtomicBool::new(hot.adaptive_speed),
+                adaptive_speed: AtomicBool::new(hot.adaptive_speed.is_on()),
                 catchup_percent: AtomicI32::new(hot.catchup_percent),
-                wait_for_keyframe: AtomicBool::new(hot.wait_for_keyframe),
-                clear_on_disconnect: AtomicBool::new(hot.clear_on_disconnect),
-                watermarks: Mutex::new(hot.watermarks),
+                wait_for_keyframe: AtomicBool::new(hot.wait_for_keyframe.is_wait()),
+                clear_on_disconnect: AtomicBool::new(hot.clear_on_disconnect.clears()),
+                target: Mutex::new(BufferTarget {
+                    user_ms: hot.watermarks.target_ms,
+                    effective: hot.watermarks,
+                }),
             },
             flags: RunFlags {
                 thread_active,
@@ -534,37 +491,21 @@ impl Shared {
         })
     }
 
+    #[must_use]
     pub fn is_active(&self) -> bool {
         self.flags.thread_active.load(Relaxed)
     }
 
-    /// Lock the audio state. The pump takes this exactly once per iteration.
     pub fn audio_state(&self) -> MutexGuard<'_, AudioState> {
         self.audio_state.lock()
     }
 
-    /// Lock the jitter buffer (only while holding, or never needing,
-    /// `audio_state`).
     pub fn audio_buf(&self) -> MutexGuard<'_, Option<AudioBuffer>> {
         self.audio_buf.lock()
     }
 }
 
-/// Plain copy of the hot settings, used to seed [`HotConfig`].
-#[derive(Debug, Clone, Copy)]
-pub struct HotValues {
-    pub reconnect_delay_s: i32,
-    pub adaptive_speed: bool,
-    pub catchup_percent: i32,
-    pub wait_for_keyframe: bool,
-    pub clear_on_disconnect: bool,
-    pub watermarks: Watermarks,
-}
-
-/// Spawn a worker thread whose panic is contained: it is logged, the run is
-/// flagged inactive (which also trips the FFmpeg interrupt watch so a receiver
-/// blocked in `av_read_frame` unblocks) and the video sleeper is woken, after
-/// which the normal stop/reconnect path takes over.
+/// Spawn a panic-contained worker thread.
 pub fn spawn_worker(
     name: &'static str,
     shared: Arc<Shared>,

@@ -5,6 +5,7 @@ use core::ptr::NonNull;
 
 use crate::audio::AudioFrame;
 use crate::data::{Data, OwnedData};
+use crate::non_null;
 use crate::panic::{guard, guard_unit};
 use crate::proc::ProcHandler;
 use crate::properties::Properties;
@@ -36,6 +37,10 @@ impl MediaState {
     /// reports them.
     fn from_sys(state: obs_sys::obs_media_state) -> Self {
         use obs_sys::obs_media_state as M;
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "libobs obs_media_state carries playback states unused by live inputs"
+        )]
         match state {
             M::OBS_MEDIA_STATE_PLAYING => Self::Playing,
             M::OBS_MEDIA_STATE_OPENING => Self::Opening,
@@ -246,8 +251,6 @@ pub fn register_source<T: Source>() {
         get_name: Some(shim_get_name::<T>),
         create: Some(shim_create::<T>),
         destroy: Some(shim_destroy::<T>),
-        get_width: None,
-        get_height: None,
         get_defaults: Some(shim_get_defaults::<T>),
         get_properties: Some(shim_get_properties::<T>),
         update: Some(shim_update::<T>),
@@ -256,44 +259,11 @@ pub fn register_source<T: Source>() {
         show: Some(shim_show::<T>),
         hide: Some(shim_hide::<T>),
         video_tick: Some(shim_video_tick::<T>),
-        video_render: None,
-        filter_video: None,
-        filter_audio: None,
-        enum_active_sources: None,
-        save: None,
-        load: None,
-        mouse_click: None,
-        mouse_move: None,
-        mouse_wheel: None,
-        focus: None,
-        key_click: None,
-        filter_remove: None,
-        type_data: core::ptr::null_mut(),
-        free_type_data: None,
-        audio_render: None,
-        enum_all_sources: None,
-        transition_start: None,
-        transition_stop: None,
-        get_defaults2: None,
-        get_properties2: None,
-        audio_mix: None,
-        icon_type: obs_sys::obs_icon_type::OBS_ICON_TYPE_UNKNOWN,
         media_play_pause: Some(shim_media_play_pause::<T>),
         media_restart: Some(shim_media_restart::<T>),
         media_stop: Some(shim_media_stop::<T>),
-        media_next: None,
-        media_previous: None,
-        media_get_duration: None,
-        media_get_time: None,
-        media_set_time: None,
         media_get_state: Some(shim_media_get_state::<T>),
-        version: 0,
-        // NULL means "the id is already unversioned", which is what libobs
-        // assumes for a source that never renamed itself.
-        unversioned_id: core::ptr::null(),
-        missing_files: None,
-        video_get_color_space: None,
-        filter_add: None,
+        ..obs_sys::obs_source_info::default()
     }));
 
     // SAFETY: `info` lives for the rest of the process and every pointer in it
@@ -306,7 +276,7 @@ pub fn register_source<T: Source>() {
 
 /// A non-owning `obs_source_t*`. Valid for the lifetime of the source that
 /// owns the plugin data, which by construction outlives every use.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceHandle(NonNull<obs_sys::obs_source_t>);
 
 // libobs source functions are thread-safe; the handle carries no state.
@@ -316,11 +286,12 @@ unsafe impl Sync for SourceHandle {}
 impl SourceHandle {
     /// # Safety
     /// `ptr` must be a live `obs_source_t` that outlives the handle's use.
+    #[doc(hidden)]
     pub unsafe fn from_raw(ptr: NonNull<obs_sys::obs_source_t>) -> Self {
         Self(ptr)
     }
 
-    pub fn as_ptr(&self) -> *mut obs_sys::obs_source_t {
+    pub(crate) fn as_ptr(&self) -> *mut obs_sys::obs_source_t {
         self.0.as_ptr()
     }
 
@@ -338,7 +309,7 @@ impl SourceHandle {
     pub fn settings(&self) -> OwnedData {
         // SAFETY: live handle; libobs returns a reference this value owns.
         let ptr = unsafe { obs_sys::obs_source_get_settings(self.as_ptr()) };
-        let ptr = NonNull::new(ptr).expect("obs_source_get_settings returned NULL");
+        let ptr = non_null(ptr, "obs_source_get_settings");
         // SAFETY: a fresh reference, released by `OwnedData::drop`.
         unsafe { OwnedData::from_raw(ptr) }
     }
@@ -426,7 +397,7 @@ impl SourceHandle {
         // SAFETY: live handle; the handler belongs to the source and so lives
         // at least as long as the borrow the return type carries.
         let ptr = unsafe { obs_sys::obs_source_get_proc_handler(self.as_ptr()) };
-        let ptr = NonNull::new(ptr).expect("obs_source_get_proc_handler returned NULL");
+        let ptr = non_null(ptr, "obs_source_get_proc_handler");
         unsafe { ProcHandler::from_raw(ptr) }
     }
 

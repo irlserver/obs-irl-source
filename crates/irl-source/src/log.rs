@@ -1,4 +1,4 @@
-//! `[irl-source]`-prefixed logging over `obs::log::blog`.
+//! `[irl-source]`-prefixed logging over `obs::log::blog` with URL/credential redaction.
 
 pub const PREFIX: &str = "irl-source";
 
@@ -29,10 +29,8 @@ pub fn emit(level: obs::log::Level, args: std::fmt::Arguments<'_>) {
     obs::log::blog_prefixed(level, PREFIX, &args.to_string());
 }
 
-/// The redacted form of an input URL: protocol, hostname and port only.
-/// Paths, userinfo, query parameters and fragments can all contain
-/// credentials (SRT passphrases, RTMP stream keys), so they are never copied
-/// into the log.
+/// Redacted input URL: protocol, hostname and port only (no credentials/path/query).
+#[must_use]
 pub fn redacted_input_url(url: &std::ffi::CStr) -> String {
     let p = ffmpeg::url_split(url);
     if p.protocol.is_empty() {
@@ -51,21 +49,14 @@ pub fn redacted_input_url(url: &std::ffi::CStr) -> String {
     }
 }
 
-/// `[irl-source] <action>: <redacted url>` at INFO.
 pub fn log_input_url(action: &str, url: &std::ffi::CStr) {
     irl_info!("{action}: {}", redacted_input_url(url));
 }
 
-/// Query-parameter names whose *value* is a credential.
-///
-/// [`redacted_log_line`] blanks these wherever they appear, not only inside a
-/// URL: FFmpeg prints a bare option string when it fails to parse one
-/// (`libavformat/avio.c`: "Error parsing options string %s"), with no scheme
-/// in front of it for the URL pass to recognise.
 const SENSITIVE_PARAMS: &[&str] = &[
-    "passphrase", // SRT
-    "streamid",   // SRT — carries the publish key on most ingests
-    "secret",     // RIST
+    "passphrase",
+    "streamid",
+    "secret",
     "password",
     "passwd",
     "token",
@@ -73,32 +64,25 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "key",
 ];
 
-/// One line of FFmpeg's own logging, with every credential removed.
-///
-/// FFmpeg logs whole URLs at warning and error level (`libavformat/libsrt.c`
-/// prints `h->filename`, the user's full `srt://…?passphrase=…&streamid=…`,
-/// for "Connection to %s failed"). Every `scheme://…` token is cut down to the
-/// [`redacted_input_url`] form, and the value of any `SENSITIVE_PARAMS` key
-/// that survives outside a URL is dropped.
+/// Strip URL credentials and sensitive query-parameter values from an FFmpeg log line.
+#[must_use]
 pub fn redacted_log_line(line: &str) -> String {
     redact_sensitive_params(&redact_urls(line))
 }
 
-/// Rewrite every `scheme://…` token down to `scheme://host[:port]`.
 fn redact_urls(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while let Some(rel) = line[i..].find("://") {
         let sep = i + rel;
-        // Walk back over the scheme. Every byte accepted here is ASCII, so
-        // this cannot land inside a multi-byte character.
         let mut start = sep;
-        while start > i && is_scheme_byte(bytes[start - 1]) {
+        while start > i
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
+        {
             start -= 1;
         }
-        // A scheme is at least one character and starts with a letter; without
-        // one this is a bare "://" in prose, not a URL.
         if start == sep || !bytes[start].is_ascii_alphabetic() {
             out.push_str(&line[i..sep + 3]);
             i = sep + 3;
@@ -107,11 +91,10 @@ fn redact_urls(line: &str) -> String {
         let rest = sep + 3;
         let mut end = rest
             + line[rest..]
-                .find(is_url_terminator)
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | '|')
+                })
                 .unwrap_or(line.len() - rest);
-        // FFmpeg ends sentences with the URL in them ("Cannot open connection
-        // %s.\n"). Leave that punctuation in the line rather than eating it
-        // as part of the URL.
         while end > rest && matches!(bytes[end - 1], b'.' | b',' | b';' | b':' | b'!') {
             end -= 1;
         }
@@ -123,7 +106,6 @@ fn redact_urls(line: &str) -> String {
     out
 }
 
-/// Blank the value of every [`SENSITIVE_PARAMS`] key still in the line.
 fn redact_sensitive_params(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -131,11 +113,12 @@ fn redact_sensitive_params(line: &str) -> String {
     while let Some(rel) = line[i..].find('=') {
         let eq = i + rel;
         let mut start = eq;
-        while start > i && is_param_byte(bytes[start - 1]) {
+        while start > i
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'_' | b'-' | b'.'))
+        {
             start -= 1;
         }
-        // Only a key that starts where a parameter can start, so that the tail
-        // of some longer word ("...monkey=") is not mistaken for one.
         let at_boundary = start == 0
             || matches!(
                 bytes[start - 1],
@@ -150,7 +133,9 @@ fn redact_sensitive_params(line: &str) -> String {
         {
             out.push_str("<redacted>");
             i += line[i..]
-                .find(is_param_terminator)
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | ';' | '\'' | '"' | '`' | ',' | ')' | ']')
+                })
                 .unwrap_or(line.len() - i);
         }
     }
@@ -158,39 +143,11 @@ fn redact_sensitive_params(line: &str) -> String {
     out
 }
 
-/// [`redacted_input_url`] for a URL lifted out of a log line. An interior NUL
-/// cannot occur (the line came from a C string), but it is not worth a panic:
-/// the whole token goes if one ever does.
 fn redacted_url_str(url: &str) -> String {
-    match std::ffi::CString::new(url) {
-        Ok(c) => redacted_input_url(&c),
-        Err(_) => "<redacted>".to_owned(),
-    }
+    std::ffi::CString::new(url).map_or_else(|_| "<redacted>".to_owned(), |c| redacted_input_url(&c))
 }
 
-fn is_scheme_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
-}
-
-fn is_param_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-}
-
-/// Where a URL stops in prose. Quotes matter most: FFmpeg writes `'%s'`.
-fn is_url_terminator(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>' | '|')
-}
-
-fn is_param_terminator(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '&' | ';' | '\'' | '"' | '`' | ',' | ')' | ']')
-}
-
-/// Route the bundled FFmpeg's warnings and errors into the OBS log as
-/// `[irl-source] [ffmpeg] <line>`, redacted.
-///
-/// The bundled FFmpeg is statically linked and hidden behind the module's
-/// symbol map, so the host's own `av_log` callback cannot see it, and FFmpeg's
-/// default one writes to a stderr a Windows OBS does not have.
+/// Route bundled FFmpeg warnings/errors into the OBS log, redacted.
 pub fn route_ffmpeg_log() {
     ffmpeg::log::route_to(|level, line| {
         let level = match level {

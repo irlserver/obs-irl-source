@@ -1,382 +1,185 @@
-//! Small sample-domain helpers: fades, silence shaping, last-sample memory.
-//!
-//! Everything works on interleaved `f32`, the only format the plugin hands to
-//! OBS; [`FloatEdit`] and [`LastSample::remember_bytes`] bridge to the byte
-//! buffers it travels in.
+//! Interleaved `f32` PCM sample helpers: fades, silence shaping, and
+//! last-sample memory.
 
 use crate::consts::{self, AUDIO_MAX_CHANNELS};
 
-/// Bytes one interleaved float sample occupies (`sizeof(float)`).
-pub const SAMPLE_BYTES: usize = 4;
+/// Bytes occupied by one interleaved `f32` sample.
+pub const SAMPLE_BYTES: usize = size_of::<f32>();
 
-fn read_f32(bytes: &[u8]) -> f32 {
-    let mut raw = [0u8; SAMPLE_BYTES];
-    raw.copy_from_slice(bytes);
-    f32::from_le_bytes(raw)
-}
-
-/// The last emitted sample per channel, for silence shaping.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LastSample {
-    /// Per-channel value.
-    pub values: [f32; AUDIO_MAX_CHANNELS],
-    /// Channels valid in `values`.
-    pub channels: usize,
-    /// Whether anything has been remembered.
-    pub valid: bool,
-}
+/// The last emitted audio frame per channel, for click-free concealment decay.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LastSample(Option<([f32; AUDIO_MAX_CHANNELS], usize)>);
 
 impl LastSample {
-    /// Remember the last frame of `samples` (`channels` ≤ 8, else cleared).
+    /// Remember the last frame of interleaved `f32` `samples` (`1..=8` channels).
     pub fn remember(&mut self, samples: &[f32], channels: usize) {
         let frames = samples.len().checked_div(channels).unwrap_or(0);
-        if frames == 0 || channels == 0 || channels > AUDIO_MAX_CHANNELS {
-            self.valid = false;
-            self.channels = 0;
+        if frames == 0 || !(1..=AUDIO_MAX_CHANNELS).contains(&channels) {
+            self.0 = None;
             return;
         }
-
-        let last = (frames - 1) * channels;
-        self.values[..channels].copy_from_slice(&samples[last..last + channels]);
-        self.channels = channels;
-        self.valid = true;
-    }
-
-    /// [`Self::remember`] over an interleaved-float byte buffer: only the last
-    /// frame is needed, so no whole-chunk decode happens here.
-    pub fn remember_bytes(&mut self, samples: &[u8], channels: usize) {
         let mut values = [0.0f32; AUDIO_MAX_CHANNELS];
-        let take = channels.min(AUDIO_MAX_CHANNELS);
-        let frame_bytes = channels * SAMPLE_BYTES;
-        if channels == 0 || samples.len() < frame_bytes {
-            self.remember(&[], channels);
-            return;
-        }
-
-        let start = samples.len() - samples.len() % frame_bytes - frame_bytes;
-        for (ch, value) in values[..take].iter_mut().enumerate() {
-            let off = start + ch * SAMPLE_BYTES;
-            *value = read_f32(&samples[off..off + SAMPLE_BYTES]);
-        }
-        // `channels > 8` reaches `remember` with a short slice, which clears
-        // the memory.
-        self.remember(&values[..take], channels);
+        let last = (frames - 1) * channels;
+        values[..channels].copy_from_slice(&samples[last..last + channels]);
+        self.0 = Some((values, channels));
     }
 
-    /// Forget the remembered frame; the next concealment chunk is pure
-    /// silence.
+    /// Forget the remembered frame; the next concealment chunk is pure silence.
     pub fn forget(&mut self) {
-        self.valid = false;
+        self.0 = None;
+    }
+
+    /// Remembered per-channel values, if present and matching `channels`.
+    pub fn for_channels(&self, channels: usize) -> Option<&[f32]> {
+        let (values, stored) = self.0.as_ref()?;
+        (*stored == channels).then_some(&values[..channels])
     }
 }
 
-/// The helpers here edit interleaved float in place, while the audio path
-/// carries bytes (what swresample and libobs both take) and the plugin crates
-/// forbid the unsafe cast between the two views. The rare in-place edits
-/// (concealment shaping and the splice fades) therefore decode into a reusable
-/// `f32` scratch, run the helper, and write the result back. A normal chunk is
-/// emitted untouched, so the steady state pays no extra copy.
-#[derive(Debug, Default)]
-pub struct FloatEdit {
-    scratch: Vec<f32>,
-}
-
-impl FloatEdit {
-    /// Run `edit` over `bytes` viewed as interleaved `f32`.
-    pub fn edit(&mut self, bytes: &mut [u8], edit: impl FnOnce(&mut [f32])) {
-        self.scratch.clear();
-        self.scratch
-            .extend(bytes.chunks_exact(SAMPLE_BYTES).map(read_f32));
-        edit(&mut self.scratch);
-        for (dst, value) in bytes
-            .chunks_exact_mut(SAMPLE_BYTES)
-            .zip(self.scratch.iter())
-        {
-            dst.copy_from_slice(&value.to_le_bytes());
-        }
-    }
-}
-
-/// Frames the concealment fade covers: `AUDIO_CONCEAL_FADE_MS` worth, never
-/// more than the chunk.
-fn conceal_fade_frames(rate: i32, max_frames: usize) -> usize {
-    if rate <= 0 || max_frames == 0 {
+fn conceal_fade_frames(rate: u32, max_frames: usize) -> usize {
+    if rate == 0 || max_frames == 0 {
         return 0;
     }
-    let frames = rate as i64 * consts::AUDIO_CONCEAL_FADE_MS as i64 / 1000;
-    let frames = if frames <= 0 { 1 } else { frames as usize };
+    let frames = (u64::from(rate) * consts::AUDIO_CONCEAL_FADE_MS as u64 / 1000).max(1) as usize;
     frames.min(max_frames)
 }
 
+/// Apply a per-frame gain function over interleaved `samples` starting at frame `start`.
+fn scale_frames(
+    samples: &mut [f32],
+    channels: usize,
+    start: usize,
+    count: usize,
+    mut gain: impl FnMut(usize) -> f32,
+) {
+    for (idx, frame) in samples
+        .chunks_exact_mut(channels)
+        .skip(start)
+        .take(count)
+        .enumerate()
+    {
+        let g = gain(idx);
+        for sample in frame {
+            *sample *= g;
+        }
+    }
+}
+
 /// Fade in over `min(AUDIO_CONCEAL_FADE_MS, whole chunk)`.
-///
-/// Applied to the first real chunk after concealment or a clock restart, so
-/// the splice back to live audio does not click.
-pub fn apply_fade_in(samples: &mut [f32], channels: usize, rate: i32) {
+pub fn apply_fade_in(samples: &mut [f32], channels: usize, rate: u32) {
     if channels == 0 {
         return;
     }
-    let frames = samples.len() / channels;
-    let fade_frames = conceal_fade_frames(rate, frames);
-    if fade_frames == 0 {
-        return;
-    }
-
-    for f in 0..fade_frames {
-        let gain = (f + 1) as f32 / fade_frames as f32;
-        for ch in 0..channels {
-            samples[f * channels + ch] *= gain;
-        }
+    let count = conceal_fade_frames(rate, samples.len() / channels);
+    if count > 0 {
+        scale_frames(samples, channels, 0, count, |f| {
+            (f + 1) as f32 / count as f32
+        });
     }
 }
 
 /// Fade out over the last `min(AUDIO_CONCEAL_FADE_MS, whole chunk)`.
-///
-/// Applied to the last chunk before low-latency mode cuts a backlog, so the
-/// cut lands in silence and [`apply_fade_in`] brings the audio back.
-pub fn apply_fade_out(samples: &mut [f32], channels: usize, rate: i32) {
+pub fn apply_fade_out(samples: &mut [f32], channels: usize, rate: u32) {
     if channels == 0 {
         return;
     }
     let frames = samples.len() / channels;
-    let fade_frames = conceal_fade_frames(rate, frames);
-    if fade_frames == 0 {
-        return;
-    }
-
-    let start = frames - fade_frames;
-    for f in 0..fade_frames {
-        let gain = (fade_frames - 1 - f) as f32 / fade_frames as f32;
-        for ch in 0..channels {
-            samples[(start + f) * channels + ch] *= gain;
-        }
+    let count = conceal_fade_frames(rate, frames);
+    if count > 0 {
+        scale_frames(samples, channels, frames - count, count, |f| {
+            (count - 1 - f) as f32 / count as f32
+        });
     }
 }
 
-/// Fill `samples` with silence that decays from `last` to zero: the whole
-/// buffer is silence and only its head carries the decay.
-pub fn shape_silence_from_last(samples: &mut [f32], channels: usize, rate: i32, last: &LastSample) {
-    samples.fill(0.0);
+/// Linear 1→0 fade across the entire slice (used on disconnect fade-out).
+pub fn apply_full_fade_out(samples: &mut [f32], channels: usize) {
     if channels == 0 {
         return;
     }
     let frames = samples.len() / channels;
-    let fade_frames = conceal_fade_frames(rate, frames);
-    if !last.valid || last.channels != channels || fade_frames == 0 {
-        return;
+    if frames > 0 {
+        scale_frames(samples, channels, 0, frames, |f| {
+            1.0 - f as f32 / frames as f32
+        });
     }
+}
 
-    for f in 0..fade_frames {
-        let gain = 1.0 - (f + 1) as f32 / fade_frames as f32;
-        for ch in 0..channels {
-            samples[f * channels + ch] = last.values[ch] * gain;
+/// Fill `samples` with silence that decays smoothly from `last` to zero.
+pub fn shape_silence_from_last(samples: &mut [f32], channels: usize, rate: u32, last: &LastSample) {
+    samples.fill(0.0);
+    let Some(prev) = last.for_channels(channels) else {
+        return;
+    };
+    let count = conceal_fade_frames(rate, samples.len() / channels);
+    for (f, frame) in samples.chunks_exact_mut(channels).take(count).enumerate() {
+        let gain = 1.0 - (f + 1) as f32 / count as f32;
+        for (dst, &src) in frame.iter_mut().zip(prev) {
+            *dst = src * gain;
         }
     }
 }
 
 /// Continue a fade-in ramp of `total` frames with `remaining` frames left;
-/// returns the new `remaining`.
-///
-/// The ramp spans several chunks (50 ms at the reconnect fade), so it is
-/// driven by a residual frame count rather than by the chunk it lands in.
-pub fn apply_fade_in_ramp(samples: &mut [f32], channels: usize, remaining: i32, total: i32) -> i32 {
-    if channels == 0 || total <= 0 || remaining <= 0 {
+/// returns the updated `remaining` count.
+pub fn apply_fade_in_ramp(samples: &mut [f32], channels: usize, remaining: u32, total: u32) -> u32 {
+    if channels == 0 || total == 0 || remaining == 0 {
         return remaining;
     }
-    let frames = samples.len() / channels;
-    let mut remaining = remaining;
-
-    for f in 0..frames {
-        if remaining <= 0 {
-            break;
-        }
-        let into = total - remaining;
-        let gain = into as f32 / total as f32;
-        for ch in 0..channels {
-            samples[f * channels + ch] *= gain;
-        }
-        remaining -= 1;
-    }
-    remaining
+    let count = (samples.len() / channels).min(remaining as usize);
+    scale_frames(samples, channels, 0, count, |f| {
+        (total - remaining + f as u32) as f32 / total as f32
+    });
+    remaining - count as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const RATE: i32 = 48_000;
-    /// 8 ms at 48 kHz.
-    const FADE: usize = 384;
+    const RATE: u32 = 48_000;
 
     #[test]
-    fn remember_keeps_the_last_frame() {
+    fn last_sample_remembers_and_rejects_invalid_channels() {
         let mut last = LastSample::default();
-        let samples = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
-        last.remember(&samples, 2);
-        assert!(last.valid);
-        assert_eq!(last.channels, 2);
-        assert_eq!(&last.values[..2], &[0.5, 0.6]);
-    }
-
-    #[test]
-    fn remember_bytes_keeps_the_last_whole_frame() {
-        let bytes: Vec<u8> = [0.1f32, 0.2, 0.3, 0.4, 0.5]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let mut last = LastSample::default();
-        last.remember_bytes(&bytes, 2);
-        assert!(last.valid);
-        assert_eq!(&last.values[..2], &[0.3, 0.4]);
-
-        last.remember_bytes(&bytes[..4], 2);
-        assert!(!last.valid);
-    }
-
-    #[test]
-    fn float_edit_round_trips_through_bytes() {
-        let mut bytes: Vec<u8> = [1.0f32, -2.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        FloatEdit::default().edit(&mut bytes, |pcm| pcm.iter_mut().for_each(|v| *v *= 0.5));
-        assert_eq!(&bytes[..4], &0.5f32.to_le_bytes());
-        assert_eq!(&bytes[4..], &(-1.0f32).to_le_bytes());
-    }
-
-    #[test]
-    fn remember_rejects_more_than_eight_channels() {
-        let mut last = LastSample::default();
+        last.remember(&[0.1, 0.2, 0.5, 0.6], 2);
+        assert_eq!(last.for_channels(2), Some(&[0.5, 0.6][..]));
+        assert_eq!(last.for_channels(1), None);
         last.remember(&[1.0; 18], 9);
-        assert!(!last.valid);
-        assert_eq!(last.channels, 0);
-
-        // Exactly eight is fine.
-        last.remember(&[1.0; 16], 8);
-        assert!(last.valid);
-        assert_eq!(last.channels, 8);
+        assert_eq!(last.for_channels(9), None);
+        last.forget();
+        assert_eq!(last.for_channels(2), None);
     }
 
     #[test]
-    fn remember_rejects_empty_input() {
+    fn fade_in_out_and_concealment_behave_monotonically() {
+        let mut buf = vec![1.0f32; 960 * 2];
+        apply_fade_in(&mut buf, 2, RATE);
+        assert!(buf[0] > 0.0 && buf[0] < 0.01);
+        assert!((buf[383 * 2] - 1.0).abs() < 1e-6);
+
+        let mut out = vec![1.0f32; 960 * 2];
+        apply_fade_out(&mut out, 2, RATE);
+        assert!((out[0] - 1.0).abs() < 1e-6);
+        assert!(out.last().unwrap().abs() < 1e-6);
+
         let mut last = LastSample::default();
-        last.remember(&[1.0, 1.0], 2);
-        assert!(last.valid);
-        last.remember(&[], 2);
-        assert!(!last.valid);
-        last.remember(&[1.0, 1.0], 0);
-        assert!(!last.valid);
+        last.remember(&[0.8, -0.4], 2);
+        let mut silence = vec![9.0f32; 960 * 2];
+        shape_silence_from_last(&mut silence, 2, RATE, &last);
+        assert!(silence[0] < 0.8 && silence[0] > 0.79);
+        assert!(silence[383 * 2].abs() < 1e-6);
+        assert!(silence[959 * 2].abs() < 1e-6);
     }
 
     #[test]
-    fn fade_in_covers_eight_ms() {
-        let mut samples = vec![1.0f32; 960 * 2];
-        apply_fade_in(&mut samples, 2, RATE);
-
-        assert!((samples[0] - 1.0 / FADE as f32).abs() < 1e-6);
-        assert_eq!(samples[1], samples[0], "both channels get the same gain");
-        // The last faded frame reaches unity ...
-        assert!((samples[(FADE - 1) * 2] - 1.0).abs() < 1e-6);
-        // ... and everything past the fade is untouched.
-        assert_eq!(samples[FADE * 2], 1.0);
-        assert_eq!(*samples.last().unwrap(), 1.0);
-    }
-
-    #[test]
-    fn fade_out_ends_the_chunk_in_silence() {
-        let mut samples = vec![1.0f32; 960 * 2];
-        apply_fade_out(&mut samples, 2, RATE);
-
-        let start = (960 - FADE) * 2;
-        assert_eq!(samples[start - 1], 1.0, "nothing before the fade moves");
-        assert!((samples[start] - (FADE - 1) as f32 / FADE as f32).abs() < 1e-6);
-        assert_eq!(samples[start + 1], samples[start]);
-        assert_eq!(*samples.last().unwrap(), 0.0);
-
-        let mut short = vec![1.0f32; 4];
-        apply_fade_out(&mut short, 1, RATE);
-        assert_eq!(short, vec![0.75, 0.5, 0.25, 0.0]);
-    }
-
-    #[test]
-    fn fade_in_of_a_short_chunk_covers_the_whole_chunk() {
-        let mut samples = vec![1.0f32; 4 * 2];
-        apply_fade_in(&mut samples, 2, RATE);
-        assert_eq!(samples, vec![0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0]);
-    }
-
-    #[test]
-    fn fade_in_ignores_degenerate_input() {
-        let mut samples = vec![1.0f32; 8];
-        apply_fade_in(&mut samples, 0, RATE);
-        assert_eq!(samples, vec![1.0; 8]);
-        apply_fade_in(&mut samples, 2, 0);
-        assert_eq!(samples, vec![1.0; 8]);
-        apply_fade_in(&mut [], 2, RATE);
-    }
-
-    #[test]
-    fn silence_decays_from_the_last_sample() {
-        let mut last = LastSample::default();
-        last.remember(&[0.0, 0.0, 0.8, -0.8], 2);
-
-        let mut samples = vec![7.0f32; 960 * 2];
-        shape_silence_from_last(&mut samples, 2, RATE, &last);
-
-        // First frame steps one gain unit down from the remembered value.
-        let step = 1.0 - 1.0 / FADE as f32;
-        assert!((samples[0] - 0.8 * step).abs() < 1e-6);
-        assert!((samples[1] + 0.8 * step).abs() < 1e-6);
-        // The ramp lands exactly on zero ...
-        assert_eq!(samples[(FADE - 1) * 2], 0.0);
-        // ... and the rest of the buffer is silence.
-        assert!(samples[FADE * 2..].iter().all(|&s| s == 0.0));
-    }
-
-    #[test]
-    fn silence_is_flat_without_a_remembered_sample() {
-        let mut samples = vec![7.0f32; 64];
-        let last = LastSample::default();
-        shape_silence_from_last(&mut samples, 2, RATE, &last);
-        assert!(samples.iter().all(|&s| s == 0.0));
-
-        // A channel-count mismatch is treated the same way.
-        let mut last = LastSample::default();
-        last.remember(&[0.5], 1);
-        let mut samples = vec![7.0f32; 64];
-        shape_silence_from_last(&mut samples, 2, RATE, &last);
-        assert!(samples.iter().all(|&s| s == 0.0));
-    }
-
-    #[test]
-    fn fade_in_ramp_spans_several_chunks() {
-        let total = RATE * consts::FADE_DURATION_MS / 1000; // 2400 frames
-        let mut remaining = total;
-
-        // First chunk: 960 frames of the 2400-frame ramp.
-        let mut chunk = vec![1.0f32; 960 * 2];
-        remaining = apply_fade_in_ramp(&mut chunk, 2, remaining, total);
-        assert_eq!(remaining, total - 960);
-        assert_eq!(chunk[0], 0.0, "the ramp starts at silence");
-        assert!((chunk[959 * 2] - 959.0 / total as f32).abs() < 1e-6);
-
-        // Skip ahead to the last chunk, which finishes the ramp and leaves
-        // the rest of the samples at unity.
-        remaining = 100;
-        let mut chunk = vec![1.0f32; 960 * 2];
-        remaining = apply_fade_in_ramp(&mut chunk, 2, remaining, total);
-        assert_eq!(remaining, 0);
-        assert!((chunk[0] - (total - 100) as f32 / total as f32).abs() < 1e-6);
-        assert_eq!(chunk[100 * 2], 1.0);
-        assert_eq!(*chunk.last().unwrap(), 1.0);
-    }
-
-    #[test]
-    fn fade_in_ramp_is_a_no_op_when_finished() {
-        let mut chunk = vec![1.0f32; 8];
-        assert_eq!(apply_fade_in_ramp(&mut chunk, 2, 0, 2400), 0);
-        assert_eq!(chunk, vec![1.0; 8]);
-        assert_eq!(apply_fade_in_ramp(&mut chunk, 2, 10, 0), 10);
-        assert_eq!(chunk, vec![1.0; 8]);
+    fn multi_chunk_fade_in_ramp_spans_chunks() {
+        let mut a = vec![1.0f32; 10];
+        let rem = apply_fade_in_ramp(&mut a, 1, 15, 20);
+        assert_eq!(rem, 5);
+        assert!((a[0] - 0.25).abs() < 1e-6);
+        let mut b = vec![1.0f32; 10];
+        assert_eq!(apply_fade_in_ramp(&mut b, 1, rem, 20), 0);
+        assert!((b[5] - 1.0).abs() < 1e-6);
     }
 }

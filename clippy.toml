@@ -1,3 +1,15 @@
-# Keep the FFI crates honest about where unsafe lives; irl-core and irl-source
-# carry #![forbid(unsafe_code)] and this file only tunes the remaining lints.
-avoid-breaking-exported-api = false
+# Strict AI-guardrail Clippy thresholds.
+# Enforces flat control flow, small functions, and discriminated unions over
+# boolean/flag soup.
+
+cognitive-complexity-threshold = 12
+too-many-lines-threshold = 65
+too-many-arguments-threshold = 5
+max-struct-bools = 1
+max-fn-params-bools = 1
+type-complexity-threshold = 150
+
+# Allow panic helpers inside #[cfg(test)] and integration tests only.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

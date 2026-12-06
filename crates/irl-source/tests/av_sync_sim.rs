@@ -22,6 +22,18 @@
 //! `network_sim.rs`. Video packets go through the real channel and the video
 //! thread's real intake loop, and a stub turns each packet into its frame.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_ptr_alignment,
+    clippy::struct_excessive_bools,
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::unused_self,
+    clippy::unnecessary_wraps,
+    reason = "end-to-end A/V sync test harness"
+)]
+
 mod common;
 
 use std::sync::Arc;
@@ -33,7 +45,7 @@ use irl_core::consts;
 use obs_irl_source::audio::{AudioPump, AudioSink};
 use obs_irl_source::config::Config;
 use obs_irl_source::receiver::ReceiverFlags;
-use obs_irl_source::receiver::audio_in::AudioIntake;
+use obs_irl_source::receiver::audio_in::{AudioFrameMeta, AudioIntake};
 use obs_irl_source::receiver::decode::note_video_arrival;
 use obs_irl_source::shared::{Shared, TimedPacket};
 use obs_irl_source::source::{av_drift_ms, av_skew_ms};
@@ -751,7 +763,6 @@ impl Sim {
             shared,
             intake,
             flags: ReceiverFlags {
-                has_audio_stream: scenario.audio,
                 has_video_stream: true,
                 ..Default::default()
             },
@@ -781,8 +792,10 @@ impl Sim {
                     &self.shared,
                     &mut self.flags,
                     &frame,
-                    ffmpeg::NS_TIME_BASE,
-                    now,
+                    AudioFrameMeta {
+                        tb: ffmpeg::NS_TIME_BASE,
+                        received_ns: now,
+                    },
                 );
             }
             Media::Video(pts) => {
@@ -1608,7 +1621,7 @@ fn low_latency_audio_with_trailing_video_is_in_sync_from_the_first_frame() {
 
     let hold = report.last_stats().audio_hold_ms;
     let lead_ms = (sample_pts_ns(AUDIO_FRAMES) / 1_000_000) as i32;
-    let cushion_ms = irl_core::timing::low_latency_cushion_ms(AUDIO_FRAMES as i32, RATE);
+    let cushion_ms = irl_core::timing::low_latency_cushion_ms(AUDIO_FRAMES as i32, RATE as u32);
     assert!(
         (hold - (350 + consts::AUDIO_HOLD_MARGIN_MS - lead_ms - cushion_ms)).abs() <= 3,
         "hold {hold}ms"

@@ -2,7 +2,7 @@
 //! in the raw `obs_source_frame` / `obs_source_audio`, plus the small pure
 //! helpers around them.
 
-use obs::{AudioFormat, AudioFrame, SpeakerLayout, VideoFormat, VideoFrame};
+use obs::{AudioFrame, SpeakerLayout, VideoFormat, VideoFrame};
 
 #[test]
 fn video_frame_places_planes_and_timestamp() {
@@ -17,29 +17,36 @@ fn video_frame_places_planes_and_timestamp() {
         .timestamp(1_234_567_890);
 
     let sys = frame.as_sys();
-    assert_eq!(sys.width, 1920);
-    assert_eq!(sys.height, 1080);
-    assert_eq!(sys.format, obs::sys::video_format::VIDEO_FORMAT_I420);
-    assert_eq!(sys.timestamp, 1_234_567_890);
-
-    assert_eq!(sys.data[0].cast_const(), y.as_ptr());
-    assert_eq!(sys.data[1].cast_const(), u.as_ptr());
-    assert_eq!(sys.data[2].cast_const(), v.as_ptr());
-    assert_eq!(sys.linesize[0], 1920);
-    assert_eq!(sys.linesize[1], 960);
-    assert_eq!(sys.linesize[2], 960);
+    assert_eq!(
+        (sys.width, sys.height, sys.format, sys.timestamp),
+        (
+            1920,
+            1080,
+            obs::sys::video_format::VIDEO_FORMAT_I420,
+            1_234_567_890
+        )
+    );
+    assert_eq!(
+        [
+            sys.data[0].cast_const(),
+            sys.data[1].cast_const(),
+            sys.data[2].cast_const()
+        ],
+        [y.as_ptr(), u.as_ptr(), v.as_ptr()]
+    );
+    assert_eq!(
+        [sys.linesize[0], sys.linesize[1], sys.linesize[2]],
+        [1920, 960, 960]
+    );
 
     // Untouched planes stay NULL with a zero stride, which is how libobs tells
     // a two-plane NV12 frame from a three-plane I420 one.
-    for i in 3..obs::sys::MAX_AV_PLANES {
-        assert!(sys.data[i].is_null());
-        assert_eq!(sys.linesize[i], 0);
-    }
+    assert!(sys.data[3..].iter().all(|p| p.is_null()));
+    assert!(sys.linesize[3..].iter().all(|&s| s == 0));
 
     // Nothing has set colorimetry yet, so the whole colour block is zero.
-    assert!(!sys.full_range);
-    assert_eq!(sys.color_matrix, [0.0f32; 16]);
-    assert!(!sys.flip);
+    assert!(!sys.full_range && !sys.flip);
+    assert!(sys.color_matrix.iter().all(|v| v.to_bits() == 0));
 }
 
 #[test]
@@ -58,23 +65,16 @@ fn video_frame_colorimetry_sets_full_range_flag() {
 
     // BT.709 is a combination libobs knows, so the matrix must have been
     // written (it is all zeroes before the call).
-    assert_ne!(full.as_sys().color_matrix, [0.0f32; 16]);
+    assert!(full.as_sys().color_matrix.iter().any(|v| v.to_bits() != 0));
 }
 
 #[test]
 fn audio_frame_is_single_plane_interleaved() {
-    let samples = vec![0u8; 1024 * 2 * 4];
-    let audio = AudioFrame::interleaved(
-        &samples,
-        1024,
-        SpeakerLayout::Stereo,
-        48_000,
-        AudioFormat::Float,
-        42,
-    );
+    let samples = vec![0.0f32; 1024 * 2];
+    let audio = AudioFrame::interleaved_f32(&samples, 1024, SpeakerLayout::Stereo, 48_000, 42);
 
     let sys = audio.as_sys();
-    assert_eq!(sys.data[0], samples.as_ptr());
+    assert_eq!(sys.data[0], samples.as_ptr().cast::<u8>());
     for i in 1..obs::sys::MAX_AV_PLANES {
         assert!(sys.data[i].is_null());
     }

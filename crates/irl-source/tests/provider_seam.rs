@@ -11,6 +11,8 @@
 //! realistically be lost is someone teaching `Config::load` to read a
 //! provider key.
 
+#![expect(clippy::unwrap_used, reason = "integration test harness")]
+
 mod common;
 
 use std::fs;

@@ -1,26 +1,7 @@
-//! swscale (FFmpeg ≥ 7.1 public `SwsContext`, dynamic mode): same-size
-//! conversion of an unsupported pixel format to NV12.
-//!
-//! `sws_alloc_context()` without `sws_init_context()` — initialising would
-//! latch the legacy backend for the context's lifetime — then
-//! `sws_scale_frame(ctx, dst, src)` with a persistent, non-owning destination
-//! wrapper whose planes point into the caller's buffer. The `flags` field of
-//! the public struct is the one direct struct write in this crate; it is
-//! isolated in `set_flags` with the `av_opt_set_int("sws_flags")` fallback
-//! documented there.
-//!
-//! Why dynamic mode: FFmpeg 9.0's swscale rewrite (conversions compiled into
-//! op chains) is reachable only through `sws_alloc_context()` without
-//! `sws_init_context()`, driven by `sws_scale_frame()`. A context from
-//! `sws_getContext()` is legacy and silently ignores `SWS_UNSTABLE`.
-//!
-//! As of 9.0 the op chain refuses every conversion this plugin performs (it
-//! only builds a pass when no chroma resampling is needed) and falls back to
-//! the legacy pass bit-identically. Callers gate `SWS_UNSTABLE` on
-//! `IRL_SWS_UNSTABLE` so the new backend is one env var away; the default is
-//! `flags = 0`, the legacy backend.
+//! swscale (FFmpeg ≥ 7.1 dynamic `SwsContext`): same-size conversion of
+//! unsupported pixel formats into caller-owned NV12 planes.
 
-use core::ffi::{c_int, c_uint};
+use core::ffi::c_int;
 
 use crate::frame::Frame;
 use crate::{AVPixelFormat, Error, Result};
@@ -30,54 +11,25 @@ pub struct Scaler {
     dst: Frame,
 }
 
-// SAFETY: a SwsContext is a plain owned conversion state; the plugin's scaler
-// is owned by the video thread alone and never shared.
+// SAFETY: SwsContext is owned exclusively by the video thread.
 unsafe impl Send for Scaler {}
 
 impl Scaler {
-    /// `unstable` sets `SWS_UNSTABLE`.
-    pub fn new(unstable: bool) -> Result<Self> {
-        // SAFETY: no arguments; returns an allocated, uninitialised context or
-        // null. Deliberately no sws_init_context(): that is what would mark the
-        // context legacy and lock it to the legacy backend.
-        let ptr = unsafe { ffmpeg_sys_next::sws_alloc_context() };
+    pub fn new() -> Result<Self> {
+        // SAFETY: returns an allocated, uninitialised context for dynamic `sws_scale_frame`.
+        let mut ptr = unsafe { ffmpeg_sys_next::sws_alloc_context() };
         if ptr.is_null() {
             return Err(Error::nomem());
         }
-        let dst = match Frame::new() {
-            Ok(frame) => frame,
-            Err(err) => {
-                let mut ptr = ptr;
-                // SAFETY: `ptr` is the context we just allocated and still own.
-                unsafe { ffmpeg_sys_next::sws_free_context(&mut ptr) };
-                return Err(err);
-            }
+        let Ok(dst) = Frame::new() else {
+            // SAFETY: `ptr` was just allocated and is still owned here.
+            unsafe { ffmpeg_sys_next::sws_free_context(&raw mut ptr) };
+            return Err(Error::nomem());
         };
-        let this = Self { ptr, dst };
-        this.set_flags(if unstable {
-            ffmpeg_sys_next::SwsFlags::SWS_UNSTABLE as c_uint
-        } else {
-            0
-        });
-        Ok(this)
+        Ok(Self { ptr, dst })
     }
 
-    /// The one direct write to a public FFmpeg struct in this crate.
-    ///
-    /// `SwsContext` became public in FFmpeg 7.1 and ffmpeg-sys-next's bindgen
-    /// output exposes `flags` as a plain `c_uint` field, so this is a struct
-    /// store. Were the struct ever opaque again, the equivalent is
-    /// `av_opt_set_int(ctx as *mut c_void, c"sws_flags", flags as i64, 0)` —
-    /// the same option, reached through the AVClass instead.
-    fn set_flags(&self, flags: c_uint) {
-        // SAFETY: `self.ptr` is an allocated, not-yet-used context we own, and
-        // `flags` is a plain scalar field of the public struct.
-        unsafe { (*self.ptr).flags = flags };
-    }
-
-    /// Convert `src` into NV12 planes `y` (stride `stride`) and `uv` (same
-    /// stride, half height). Colour properties are copied from `src` so no
-    /// colourspace conversion happens.
+    /// Convert `src` into NV12 planes `y` and `uv` with stride `stride`.
     pub fn scale_into_nv12(
         &mut self,
         src: &Frame,
@@ -85,73 +37,46 @@ impl Scaler {
         uv: &mut [u8],
         stride: i32,
     ) -> Result<()> {
-        let width = src.width();
-        let height = src.height();
+        let (width, height) = (src.width(), src.height());
         if width <= 0 || height <= 0 || stride < width {
             return Err(Error::inval());
         }
         let chroma_rows = (height + 1) / 2;
-        let y_need = (stride as usize).saturating_mul(height as usize);
-        let uv_need = (stride as usize).saturating_mul(chroma_rows as usize);
-        if y.len() < y_need || uv.len() < uv_need {
+        if y.len() < (stride as usize).saturating_mul(height as usize)
+            || uv.len() < (stride as usize).saturating_mul(chroma_rows as usize)
+        {
             return Err(Error::inval());
         }
 
-        // In dynamic mode the context carries no dimensions or formats — every
-        // property comes from the frames, and sws_scale_frame() reconfigures
-        // itself when they change.
-        //
-        // The colour properties have to be copied across: dynamic mode reads
-        // them from the frames, so leaving the destination unspecified would
-        // invite a colourspace conversion the legacy path never did. This is a
-        // pixel format change only.
+        // Copy colour props so dynamic mode performs a pixel-format change only.
         self.dst.copy_video_props_from(src);
 
-        // SAFETY: `self.dst` is a frame we own with no buffers attached (its
-        // `buf[]` stays null, so nothing is freed or refcounted here). Setting
-        // `data[0]` puts sws_scale_frame() on its user-provided-buffer path, so
-        // it neither allocates nor references anything. The pointers borrow `y`
-        // and `uv` for the call only; they are cleared again below.
-        unsafe {
+        // SAFETY: `self.dst` owns no buffers; `y`/`uv` are borrowed for this call only
+        // and cleared immediately after `sws_scale_frame`.
+        let ret = unsafe {
             let raw = self.dst.as_mut_ptr();
             (*raw).width = width;
             (*raw).height = height;
             (*raw).format = AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
-            (*raw).data[0] = y.as_mut_ptr();
-            (*raw).data[1] = uv.as_mut_ptr();
-            (*raw).data[2] = core::ptr::null_mut();
-            (*raw).data[3] = core::ptr::null_mut();
-            (*raw).linesize[0] = stride;
-            (*raw).linesize[1] = stride;
-            (*raw).linesize[2] = 0;
-            (*raw).linesize[3] = 0;
-        }
-
-        // SAFETY: `self.ptr` is an allocated context, `self.dst` a fully
-        // described destination pointing at the caller's buffers, and `src` a
-        // live source frame.
-        let ret = unsafe {
-            ffmpeg_sys_next::sws_scale_frame(self.ptr, self.dst.as_mut_ptr(), src.as_ptr())
-        };
-
-        // Never leave the caller's pointers behind in a frame that outlives
-        // this call.
-        // SAFETY: `self.dst` is ours and owns none of these pointers.
-        unsafe {
-            let raw = self.dst.as_mut_ptr();
             (*raw).data = [core::ptr::null_mut(); 8];
             (*raw).linesize = [0; 8];
-        }
-
+            (*raw).data[0] = y.as_mut_ptr();
+            (*raw).data[1] = uv.as_mut_ptr();
+            (*raw).linesize[0] = stride;
+            (*raw).linesize[1] = stride;
+            let r = ffmpeg_sys_next::sws_scale_frame(self.ptr, raw, src.as_ptr());
+            (*raw).data = [core::ptr::null_mut(); 8];
+            (*raw).linesize = [0; 8];
+            r
+        };
         Error::check(ret)
     }
 }
 
 impl Drop for Scaler {
     fn drop(&mut self) {
-        // SAFETY: `&mut self.ptr` is our sole owning pointer. `self.dst` is a
-        // wrapper holding no buffers and is freed by `Frame::drop` afterwards.
-        unsafe { ffmpeg_sys_next::sws_free_context(&mut self.ptr) };
+        // SAFETY: `&raw mut self.ptr` is our sole owning pointer.
+        unsafe { ffmpeg_sys_next::sws_free_context(&raw mut self.ptr) };
     }
 }
 
@@ -159,60 +84,29 @@ impl Drop for Scaler {
 mod tests {
     use super::*;
 
-    fn nv12_buffers(width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
-        (
-            vec![0u8; width * height],
-            vec![0u8; width * height.div_ceil(2)],
-        )
-    }
-
     #[test]
-    fn converts_yuv444p_to_nv12() {
-        let mut scaler = Scaler::new(false).unwrap();
+    fn converts_yuv444p_and_rejects_undersized() {
+        let mut scaler = Scaler::new().unwrap();
         let mut src = Frame::alloc_video(AVPixelFormat::AV_PIX_FMT_YUV444P, 64, 48).unwrap();
-        // SAFETY: test-local frame we own; a mid-gray luma plane so the
-        // conversion has something recognisable to carry across.
+        // SAFETY: test-owned frame filled with mid-gray luma and constant chroma.
         unsafe {
             let raw = src.as_mut_ptr();
             for row in 0..48 {
                 let line = (*raw).data[0].add(row * (*raw).linesize[0] as usize);
                 core::ptr::write_bytes(line, 0x80, 64);
-            }
-            for plane in 1..3 {
-                for row in 0..48 {
-                    let line = (*raw).data[plane].add(row * (*raw).linesize[plane] as usize);
-                    core::ptr::write_bytes(line, 0x40, 64);
+                for plane in 1..3 {
+                    let c = (*raw).data[plane].add(row * (*raw).linesize[plane] as usize);
+                    core::ptr::write_bytes(c, 0x40, 64);
                 }
             }
         }
 
-        let (mut y, mut uv) = nv12_buffers(64, 48);
+        let (mut y, mut uv) = (vec![0u8; 64 * 48], vec![0u8; 64 * 24]);
         scaler.scale_into_nv12(&src, &mut y, &mut uv, 64).unwrap();
-        assert!(
-            y.iter().all(|&b| b == 0x80),
-            "luma should pass through unchanged"
-        );
-        assert!(uv.iter().any(|&b| b != 0), "chroma plane was not written");
-
-        // Reusable: a second call on the same context must work too.
+        assert!(y.iter().all(|&b| b == 0x80));
+        assert!(uv.iter().any(|&b| b != 0));
         scaler.scale_into_nv12(&src, &mut y, &mut uv, 64).unwrap();
-    }
 
-    #[test]
-    fn unstable_backend_flag_builds() {
-        let scaler = Scaler::new(true).unwrap();
-        // SAFETY: reading back the field we set, on a context we own.
-        assert_eq!(
-            unsafe { (*scaler.ptr).flags },
-            ffmpeg_sys_next::SwsFlags::SWS_UNSTABLE as c_uint
-        );
-    }
-
-    #[test]
-    fn rejects_undersized_destinations() {
-        let mut scaler = Scaler::new(false).unwrap();
-        let src = Frame::alloc_video(AVPixelFormat::AV_PIX_FMT_YUV444P, 64, 48).unwrap();
-        let (mut y, mut uv) = nv12_buffers(64, 48);
         assert!(
             scaler
                 .scale_into_nv12(&src, &mut y[..100], &mut uv, 64)
@@ -223,7 +117,6 @@ mod tests {
                 .scale_into_nv12(&src, &mut y, &mut uv[..10], 64)
                 .is_err()
         );
-        // A stride narrower than the picture is a caller bug, not a conversion.
         assert!(scaler.scale_into_nv12(&src, &mut y, &mut uv, 32).is_err());
     }
 }

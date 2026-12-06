@@ -436,19 +436,19 @@ fn enums_match() {
         ]
     );
     assert_enum!(
+        obs_task_type,
+        obs_task_type,
+        [
+            OBS_TASK_UI,
+            OBS_TASK_GRAPHICS,
+            OBS_TASK_AUDIO,
+            OBS_TASK_DESTROY,
+        ]
+    );
+    assert_enum!(
         video_range_type,
         video_range_type,
         [VIDEO_RANGE_DEFAULT, VIDEO_RANGE_PARTIAL, VIDEO_RANGE_FULL]
-    );
-    assert_enum!(
-        video_trc,
-        video_trc,
-        [
-            VIDEO_TRC_DEFAULT,
-            VIDEO_TRC_SRGB,
-            VIDEO_TRC_PQ,
-            VIDEO_TRC_HLG,
-        ]
     );
     assert_enum!(
         speaker_layout,

@@ -4,6 +4,8 @@ use core::ffi::CStr;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
+use crate::non_null;
+
 /// A borrowed, non-owning `obs_data_t` (settings passed into callbacks).
 #[derive(Debug, Clone, Copy)]
 pub struct Data<'a>(NonNull<obs_sys::obs_data_t>, PhantomData<&'a ()>);
@@ -75,8 +77,8 @@ impl Data<'_> {
     pub fn set_default_str(&self, key: &CStr, value: &CStr) {
         // SAFETY: live handle; libobs copies the string during the call.
         unsafe {
-            obs_sys::obs_data_set_default_string(self.as_ptr(), key.as_ptr(), value.as_ptr())
-        };
+            obs_sys::obs_data_set_default_string(self.as_ptr(), key.as_ptr(), value.as_ptr());
+        }
     }
 
     pub fn set_default_i64(&self, key: &CStr, value: i64) {
@@ -98,7 +100,7 @@ impl OwnedData {
     pub fn new() -> Self {
         // SAFETY: no arguments; libobs returns a fresh reference.
         let ptr = unsafe { obs_sys::obs_data_create() };
-        Self(NonNull::new(ptr).expect("obs_data_create returned NULL"))
+        Self(non_null(ptr, "obs_data_create"))
     }
 
     /// Borrow as [`Data`] for reading/writing.
@@ -134,7 +136,7 @@ impl DataArray {
     pub fn new() -> Self {
         // SAFETY: no arguments; libobs returns a fresh reference.
         let ptr = unsafe { obs_sys::obs_data_array_create() };
-        Self(NonNull::new(ptr).expect("obs_data_array_create returned NULL"))
+        Self(non_null(ptr, "obs_data_array_create"))
     }
 
     pub fn push_back(&self, item: &OwnedData) {

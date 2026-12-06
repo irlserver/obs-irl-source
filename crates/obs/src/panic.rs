@@ -30,7 +30,7 @@ pub fn guard<R>(what: &'static str, default: R, f: impl FnOnce() -> R) -> R {
 
 /// [`guard`] for unit-returning callbacks.
 pub fn guard_unit(what: &'static str, f: impl FnOnce()) {
-    guard(what, (), f)
+    guard(what, (), f);
 }
 
 /// Extract a printable message from a panic payload (`&str` / `String`).

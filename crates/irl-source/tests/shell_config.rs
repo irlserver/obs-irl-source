@@ -7,8 +7,9 @@ mod common;
 
 use std::ffi::CString;
 
-use irl_core::{HwDecode, Watermarks, consts};
+use irl_core::{HwDecode, HwDecodeParse, Watermarks, consts};
 use obs_irl_source::config::Config;
+use obs_irl_source::shared::{AdaptiveSpeed, DisconnectAction, KeyframeGate};
 
 fn config() -> Config {
     common::default_config("srt://example.invalid:9000")
@@ -53,7 +54,7 @@ fn every_other_setting_is_applied_in_place() {
     assert!(!base.requires_restart(&buffer));
 
     let mut adaptive = config();
-    adaptive.hot.adaptive_speed = !base.hot.adaptive_speed;
+    adaptive.hot.adaptive_speed = AdaptiveSpeed::from(!base.hot.adaptive_speed.is_on());
     assert!(!base.requires_restart(&adaptive));
 
     let mut catchup = config();
@@ -61,11 +62,11 @@ fn every_other_setting_is_applied_in_place() {
     assert!(!base.requires_restart(&catchup));
 
     let mut keyframe = config();
-    keyframe.hot.wait_for_keyframe = !base.hot.wait_for_keyframe;
+    keyframe.hot.wait_for_keyframe = KeyframeGate::from(!base.hot.wait_for_keyframe.is_wait());
     assert!(!base.requires_restart(&keyframe));
 
     let mut clear = config();
-    clear.hot.clear_on_disconnect = !base.hot.clear_on_disconnect;
+    clear.hot.clear_on_disconnect = DisconnectAction::from(!base.hot.clear_on_disconnect.clears());
     assert!(!base.requires_restart(&clear));
 
     let mut inactive = config();
@@ -85,13 +86,13 @@ fn an_empty_url_reads_as_no_url() {
 /// collection saved on Windows or Linux can carry it to a Mac.
 #[test]
 fn nvdec_survives_only_where_it_exists() {
-    let (mode, degraded) = HwDecode::from_i64(
+    let parsed = HwDecode::from_i64(
         HwDecode::Nvdec.as_i64(),
         obs_irl_source::config::NVDEC_AVAILABLE,
     );
     if cfg!(any(windows, target_os = "linux")) {
-        assert_eq!((mode, degraded), (HwDecode::Nvdec, false));
+        assert_eq!(parsed, HwDecodeParse::Exact(HwDecode::Nvdec));
     } else {
-        assert_eq!((mode, degraded), (HwDecode::Auto, true));
+        assert_eq!(parsed, HwDecodeParse::NvdecUnavailable);
     }
 }

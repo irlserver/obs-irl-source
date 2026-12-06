@@ -19,3 +19,6 @@ layout-test = ["dep:bindgen"]
 
 [build-dependencies]
 bindgen = { workspace = true, optional = true }
+
+[lints]
+workspace = true

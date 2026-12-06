@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
@@ -103,7 +104,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
             "--video-pid" => video_pid = Some(parse_pid(&value).ok_or_else(|| bad("not a PID"))?),
             "--delay-ms" => delay = Some(parse_non_negative(&value).ok_or_else(|| bad("not ms"))?),
             "--stall-ms" => {
-                stall_ms = Some(parse_non_negative(&value).ok_or_else(|| bad("not ms"))?)
+                stall_ms = Some(parse_non_negative(&value).ok_or_else(|| bad("not ms"))?);
             }
             "--stall-every" => {
                 let secs = parse_non_negative(&value).filter(|s| *s > 0.0);
@@ -247,7 +248,9 @@ impl Relay {
             .delay_ms(now.duration_since(origin).as_secs_f64());
         let release = now + Duration::from_secs_f64(delay_ms / 1000.0);
         for chunk in datagram.chunks_exact(TS_LEN) {
-            let pkt: Packet = chunk.try_into().expect("chunks_exact yields TS_LEN bytes");
+            let Ok(pkt): Result<Packet, _> = chunk.try_into() else {
+                continue;
+            };
             let pid = pid_of(&pkt);
             self.counts.entry(pid).or_default().0 += 1;
             self.learn(pid, &pkt);
@@ -277,11 +280,10 @@ impl Relay {
     }
 
     fn release_due(&mut self, now: Instant) {
-        while let Some((at, _)) = self.held.front()
-            && *at <= now
-        {
-            let (_, pkt) = self.held.pop_front().expect("front was Some");
-            self.emit(&pkt);
+        while self.held.front().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, pkt)) = self.held.pop_front() {
+                self.emit(&pkt);
+            }
         }
     }
 
@@ -315,21 +317,19 @@ impl Relay {
             } else {
                 ""
             };
-            line.push_str(&format!(" | {pid:#06x}{tag} {inn}/{out}"));
+            let _ = write!(line, " | {pid:#06x}{tag} {inn}/{out}");
         }
         line
     }
 }
 
-fn run(cfg: Config) -> std::io::Result<()> {
+fn run(cfg: &Config) -> std::io::Result<()> {
     let listen = UdpSocket::bind(cfg.listen)?;
     let any: SocketAddr = if cfg.to.is_ipv4() {
-        "0.0.0.0:0"
+        SocketAddr::from(([0, 0, 0, 0], 0))
     } else {
-        "[::]:0"
-    }
-    .parse()
-    .expect("literal address");
+        SocketAddr::from(([0u16; 8], 0))
+    };
     let mut relay = Relay {
         out: UdpSocket::bind(any)?,
         to: cfg.to,
@@ -385,7 +385,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(cfg) {
+    match run(&cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("skew-relay: {e}");

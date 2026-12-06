@@ -1,4 +1,4 @@
-//! Video path: the video thread, its decoder and the hand-over to libobs.
+//! Video path: video thread, decoder, intake, transfer/conversion, and pacing.
 
 pub mod decode;
 pub mod intake;
@@ -12,8 +12,7 @@ use crate::shared::Shared;
 pub use intake::DecodeState;
 pub use thread::VideoThread;
 
-/// Where output frames go. Production is [`obs::SourceHandle`]; tests use a
-/// recording sink.
+/// Destination for output video frames (production: `obs::SourceHandle`; tests: recording sink).
 pub trait VideoSink: Send {
     fn output_video(&self, frame: &obs::VideoFrame<'_>);
     fn output_video_none(&self);
@@ -21,16 +20,13 @@ pub trait VideoSink: Send {
 
 impl VideoSink for obs::SourceHandle {
     fn output_video(&self, frame: &obs::VideoFrame<'_>) {
-        obs::SourceHandle::output_video(self, frame)
+        obs::SourceHandle::output_video(self, frame);
     }
     fn output_video_none(&self) {
-        obs::SourceHandle::output_video_none(self)
+        obs::SourceHandle::output_video_none(self);
     }
 }
 
-/// Video thread body: decode queued packets as they come due, transfer to
-/// system memory, pace, convert and output; consume clear requests; drain on
-/// exit.
 pub fn video_thread(shared: Arc<Shared>) {
     VideoThread::new(shared).run();
 }

@@ -1,40 +1,113 @@
-//! Process-wide provider state, and the workers that change it.
-//!
-//! Lock discipline: the registry mutex is a leaf. Nothing does I/O or calls a
-//! hook while holding it, and it is never taken while a plugin lock is held,
-//! so it cannot join the receiver's lock order. Readers clone what they need
-//! and drop the guard.
-//!
-//! Everything that talks to the network runs on a throwaway thread, except
-//! [`resolve`], which the properties dialog needs an answer from before its
-//! callback returns. The threads are not the receiver's workers: a sign-in
-//! outlives any one source, and touches the plugin only through the
-//! `wake_dialogs` hook after the state file is written.
+//! Process-wide provider state and background sign-in / refresh / sign-out workers.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-use crate::api::{self, ApiError, Ingest, valid_ingest_id};
-use crate::discovery::{self, normalize_base_url};
-use crate::hooks::{self, log_info, log_warn};
-use crate::loopback::{self, Handoff, Outcome};
+use crate::oauth::{self, Handoff, Outcome};
+use crate::protocol::{
+    self, ApiError, Ingest, OidcEndpoints, ProviderDoc, normalize_base_url, valid_ingest_id,
+    version_at_least,
+};
 use crate::store::{self, Stored};
-use crate::{browser, oauth, version};
+use crate::{log_info, log_warn};
+
+/// Explicit session lifecycle — eliminates smeared `Option` / `bool` checks.
+#[derive(Clone, Debug)]
+enum Session {
+    SignedOut,
+    Ephemeral {
+        access_token: String,
+        ingests: Vec<Ingest>,
+    },
+    Refreshable {
+        refresh_token: String,
+        access_token: Option<String>,
+        ingests: Vec<Ingest>,
+    },
+}
+
+impl Session {
+    fn from_stored(refresh_token: Option<String>, ingests: Vec<Ingest>) -> Self {
+        match refresh_token {
+            Some(refresh_token) => Self::Refreshable {
+                refresh_token,
+                access_token: None,
+                ingests,
+            },
+            None => Self::SignedOut,
+        }
+    }
+
+    fn is_signed_in(&self) -> bool {
+        !matches!(self, Self::SignedOut)
+    }
+
+    fn access_token(&self) -> Option<&str> {
+        match self {
+            Self::SignedOut => None,
+            Self::Ephemeral { access_token, .. } => Some(access_token),
+            Self::Refreshable { access_token, .. } => access_token.as_deref(),
+        }
+    }
+
+    fn refresh_token(&self) -> Option<&str> {
+        match self {
+            Self::Refreshable { refresh_token, .. } => Some(refresh_token),
+            Self::SignedOut | Self::Ephemeral { .. } => None,
+        }
+    }
+
+    fn ingests(&self) -> &[Ingest] {
+        match self {
+            Self::SignedOut => &[],
+            Self::Ephemeral { ingests, .. } | Self::Refreshable { ingests, .. } => ingests,
+        }
+    }
+
+    fn set_ingests(&mut self, next: Vec<Ingest>) {
+        match self {
+            Self::SignedOut => {}
+            Self::Ephemeral { ingests, .. } | Self::Refreshable { ingests, .. } => *ingests = next,
+        }
+    }
+}
 
 struct Entry {
-    stored: Stored,
-    /// In memory only. A restart costs one refresh call.
-    access_token: Option<String>,
+    base_url: String,
+    doc: ProviderDoc,
+    oidc: OidcEndpoints,
+    client_id: Option<String>,
+    session: Session,
+}
+
+impl Entry {
+    fn from_stored(s: Stored) -> Self {
+        Self {
+            base_url: s.base_url,
+            doc: s.doc,
+            oidc: s.oidc,
+            client_id: s.client_id,
+            session: Session::from_stored(s.refresh_token, s.ingests),
+        }
+    }
+
+    fn to_stored(&self) -> Stored {
+        Stored {
+            base_url: self.base_url.clone(),
+            doc: self.doc.clone(),
+            oidc: self.oidc.clone(),
+            client_id: self.client_id.clone(),
+            refresh_token: self.session.refresh_token().map(str::to_owned),
+            ingests: self.session.ingests().to_vec(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Registry {
     by_id: HashMap<String, Entry>,
-    /// Base URLs with a browser round-trip in flight, so a second click does
-    /// not bind a second port and open a second tab.
     signing_in: HashSet<String>,
 }
 
@@ -43,15 +116,10 @@ static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| {
         let mut reg = Registry::default();
-        if let Some(dir) = &hooks::hooks().state_dir {
+        if let Some(dir) = &crate::hooks().state_dir {
             for stored in store::load_all(dir) {
-                reg.by_id.insert(
-                    stored.doc.id.clone(),
-                    Entry {
-                        stored,
-                        access_token: None,
-                    },
-                );
+                reg.by_id
+                    .insert(stored.doc.id.clone(), Entry::from_stored(stored));
             }
         }
         Mutex::new(reg)
@@ -61,12 +129,12 @@ fn registry() -> &'static Mutex<Registry> {
 fn id_for(reg: &Registry, base_url: &str) -> Option<String> {
     reg.by_id
         .values()
-        .find(|e| e.stored.base_url == base_url)
-        .map(|e| e.stored.doc.id.clone())
+        .find(|e| e.base_url == base_url)
+        .map(|e| e.doc.id.clone())
 }
 
 fn persist(stored: &Stored) {
-    if let Some(dir) = &hooks::hooks().state_dir
+    if let Some(dir) = &crate::hooks().state_dir
         && let Err(e) = store::save(dir, stored)
     {
         log_warn!(
@@ -76,41 +144,55 @@ fn persist(stored: &Stored) {
     }
 }
 
-/// What the properties dialog shows for one provider. Read from cached state;
-/// building a dialog never touches the network.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderView {
-    pub id: String,
-    pub name: String,
-    pub signed_in: bool,
-    pub ingests: Vec<Ingest>,
-    /// The provider's `min_plugin_version`, when this plugin is below it.
-    pub unsupported: Option<String>,
+/// Mutate an entry under a single lock acquisition and persist outside the lock.
+fn mutate_and_persist(id: &str, f: impl FnOnce(&mut Entry)) {
+    let snapshot = {
+        let mut reg = registry().lock();
+        reg.by_id.get_mut(id).map(|e| {
+            f(e);
+            e.to_stored()
+        })
+    };
+    if let Some(stored) = snapshot {
+        persist(&stored);
+    }
 }
 
-/// `None` until the provider at `base_url` has been discovered once.
-#[must_use]
+/// What the properties dialog displays for a discovered provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderView {
+    /// Plugin is below the provider's `min_plugin_version`.
+    Unsupported { min_version: String },
+    /// Discovered, not signed in.
+    SignedOut,
+    /// Signed in with cached ingest list.
+    SignedIn { ingests: Vec<Ingest> },
+}
+
+/// Cached dialog view for `base_url`, or `None` if never discovered.
 pub fn provider_for(base_url: &str) -> Option<ProviderView> {
     let base_url = normalize_base_url(base_url)?;
     let reg = registry().lock();
     let entry = reg.by_id.get(&id_for(&reg, &base_url)?)?;
-    let doc = &entry.stored.doc;
-    let unsupported = doc
+    if let Some(min) = entry
+        .doc
         .min_plugin_version
         .as_deref()
-        .filter(|min| !version::at_least(hooks::hooks().plugin_version, min))
-        .map(str::to_owned);
-    Some(ProviderView {
-        id: doc.id.clone(),
-        name: doc.name.clone(),
-        signed_in: entry.stored.refresh_token.is_some() || entry.access_token.is_some(),
-        ingests: entry.stored.ingests.clone(),
-        unsupported,
+        .filter(|min| !version_at_least(crate::hooks().plugin_version, min))
+    {
+        return Some(ProviderView::Unsupported {
+            min_version: min.to_owned(),
+        });
+    }
+    Some(if entry.session.is_signed_in() {
+        ProviderView::SignedIn {
+            ingests: entry.session.ingests().to_vec(),
+        }
+    } else {
+        ProviderView::SignedOut
     })
 }
 
-/// Releases the sign-in slot however the worker ends, panic included;
-/// otherwise one panic would wedge the button for the life of the process.
 struct SignInSlot(String);
 
 impl Drop for SignInSlot {
@@ -125,8 +207,7 @@ fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Discover the provider, open the browser, wait for the redirect, exchange
-/// the code, load the list. Returns at once; the work is on a thread.
+/// Discover, run browser OAuth+PKCE sign-in, and load ingests on a background thread.
 pub fn sign_in(base_url: &str) {
     let Some(base_url) = normalize_base_url(base_url) else {
         log_warn!("The provider URL must start with https://");
@@ -139,219 +220,163 @@ pub fn sign_in(base_url: &str) {
     let slot = SignInSlot(base_url.clone());
     spawn("irl-provider-signin", move || {
         let _slot = slot;
-        run_sign_in(&base_url);
-        (hooks::hooks().wake_dialogs)();
+        if let Err(msg) = run_sign_in(&base_url) {
+            log_warn!("{msg}");
+        }
+        (crate::hooks().wake_dialogs)();
     });
 }
 
-fn run_sign_in(base_url: &str) {
-    let (doc, oidc) = match discovery::fetch(base_url) {
-        Ok(d) => d,
-        Err(e) => {
-            log_warn!("Could not read the provider document at {base_url}: {e}");
-            return;
+fn upsert_discovered(base_url: &str, doc: &ProviderDoc, oidc: &OidcEndpoints) -> Option<String> {
+    let mut reg = registry().lock();
+    let stale: Vec<String> = reg
+        .by_id
+        .values()
+        .filter(|e| e.base_url == base_url && e.doc.id != doc.id)
+        .map(|e| e.doc.id.clone())
+        .collect();
+    for id in stale {
+        reg.by_id.remove(&id);
+        if let Some(dir) = &crate::hooks().state_dir {
+            store::remove(dir, &id);
         }
-    };
-    let name = doc.name.clone();
-
-    // Remember the documents whatever happens next, so the dialog can name
-    // the provider and show a version message without a network call.
-    let client_id = {
-        let mut reg = registry().lock();
-        // A provider that changed its id leaves a file under the old one.
-        let stale: Vec<String> = reg
-            .by_id
-            .values()
-            .filter(|e| e.stored.base_url == base_url && e.stored.doc.id != doc.id)
-            .map(|e| e.stored.doc.id.clone())
-            .collect();
-        for id in stale {
-            reg.by_id.remove(&id);
-            if let Some(dir) = &hooks::hooks().state_dir {
-                store::remove(dir, &id);
-            }
-        }
-        let previous = reg.by_id.remove(&doc.id);
-        let client_id = doc
-            .client_id
-            .clone()
-            .or_else(|| previous.as_ref().and_then(|e| e.stored.client_id.clone()));
-        // The session survives the refreshed documents. Every path below can
-        // return early (the version gate, a refused registration, a browser
-        // that does not open, a sign-in the user abandons), and clearing it
-        // here would sign the user out for pressing Sign in a second time.
-        // A provider reached at another base URL is another origin: its
-        // refresh token must not be replayed to this one.
-        let session = previous.filter(|e| e.stored.base_url == base_url);
-        reg.by_id.insert(
-            doc.id.clone(),
-            Entry {
-                stored: Stored {
-                    base_url: base_url.to_owned(),
-                    doc: doc.clone(),
-                    oidc: oidc.clone(),
-                    client_id: client_id.clone(),
-                    refresh_token: session
-                        .as_ref()
-                        .and_then(|e| e.stored.refresh_token.clone()),
-                    ingests: session
-                        .as_ref()
-                        .map(|e| e.stored.ingests.clone())
-                        .unwrap_or_default(),
-                },
-                access_token: session.and_then(|e| e.access_token),
-            },
-        );
-        client_id
-    };
-
-    if let Some(min) = &doc.min_plugin_version
-        && !version::at_least(hooks::hooks().plugin_version, min)
-    {
-        log_warn!(
-            "{name} needs plugin version {min} or newer; this is {}",
-            hooks::hooks().plugin_version
-        );
-        persist_entry(&doc.id);
-        return;
     }
-
-    let client_id = match client_id {
-        Some(id) => id,
-        None => match &oidc.registration_endpoint {
-            Some(endpoint) => {
-                match oauth::register_client(endpoint, &loopback::all_redirect_uris(), &doc.scope) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        log_warn!("{name} refused to register the plugin as a client: {e}");
-                        return;
-                    }
-                }
-            }
-            None => {
-                log_warn!("{name} publishes neither a client_id nor a registration endpoint");
-                return;
-            }
+    let previous = reg.by_id.remove(&doc.id);
+    let client_id = doc
+        .client_id
+        .clone()
+        .or_else(|| previous.as_ref().and_then(|e| e.client_id.clone()));
+    let session = previous
+        .filter(|e| e.base_url == base_url)
+        .map_or(Session::SignedOut, |e| e.session);
+    reg.by_id.insert(
+        doc.id.clone(),
+        Entry {
+            base_url: base_url.to_owned(),
+            doc: doc.clone(),
+            oidc: oidc.clone(),
+            client_id: client_id.clone(),
+            session,
         },
-    };
-    set_client_id(&doc.id, &client_id);
-    persist_entry(&doc.id);
+    );
+    client_id
+}
 
-    let handoff = match Handoff::bind(oauth::nonce()) {
-        Ok(h) => h,
-        Err(e) => {
-            log_warn!("Could not listen for the {name} sign-in on a loopback port: {e}");
-            return;
-        }
-    };
-    let pkce = oauth::new_pkce();
+fn resolve_client_id(
+    name: &str,
+    existing: Option<String>,
+    oidc: &OidcEndpoints,
+    scope: &str,
+) -> Result<String, String> {
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let endpoint = oidc.registration_endpoint.as_deref().ok_or_else(|| {
+        format!("{name} publishes neither a client_id nor a registration endpoint")
+    })?;
+    oauth::register_client(endpoint, &oauth::all_redirect_uris(), scope)
+        .map_err(|e| format!("{name} refused to register the plugin as a client: {e}"))
+}
+
+fn browser_exchange(
+    doc: &ProviderDoc,
+    oidc: &OidcEndpoints,
+    client_id: &str,
+) -> Result<oauth::Tokens, String> {
+    let name = &doc.name;
+    let handoff = Handoff::bind(oauth::nonce()?)
+        .map_err(|e| format!("Could not listen for the {name} sign-in on a loopback port: {e}"))?;
+    let pkce = oauth::new_pkce()?;
     let redirect_uri = handoff.redirect_uri();
     let url = oauth::AuthorizeRequest {
         endpoint: &oidc.authorization_endpoint,
-        client_id: &client_id,
+        client_id,
         redirect_uri: &redirect_uri,
         scope: &doc.scope,
         state: handoff.state(),
         code_challenge: &pkce.challenge,
     }
     .url();
-    if let Err(e) = browser::open(&url) {
-        log_warn!("Could not open the browser for the {name} sign-in: {e}");
-        return;
-    }
+    oauth::open_browser(&url)
+        .map_err(|e| format!("Could not open the browser for the {name} sign-in: {e}"))?;
     log_info!("Opened the {name} sign-in in your browser");
 
     let code = match handoff.wait() {
         Outcome::Code(code) => code,
-        Outcome::Denied(error) => {
-            log_warn!("{name} did not complete the sign-in: {error}");
-            return;
-        }
-        Outcome::TimedOut => {
-            log_warn!("The {name} sign-in was not completed");
-            return;
-        }
+        Outcome::Denied(err) => return Err(format!("{name} did not complete the sign-in: {err}")),
+        Outcome::TimedOut => return Err(format!("The {name} sign-in was not completed")),
     };
-
-    let tokens = match oauth::exchange_code(
+    oauth::exchange_code(
         &oidc.token_endpoint,
-        &client_id,
+        client_id,
         &code,
         &redirect_uri,
         &pkce.verifier,
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            log_warn!("{name} rejected the sign-in code: {e}");
-            return;
-        }
-    };
+    )
+    .map_err(|e| format!("{name} rejected the sign-in code: {e}"))
+}
+
+fn run_sign_in(base_url: &str) -> Result<(), String> {
+    let (doc, oidc) = protocol::fetch_discovery(base_url)
+        .map_err(|e| format!("Could not read the provider document at {base_url}: {e}"))?;
+    let name = &doc.name;
+    let existing_client = upsert_discovered(base_url, &doc, &oidc);
+
+    if let Some(min) = &doc.min_plugin_version
+        && !version_at_least(crate::hooks().plugin_version, min)
+    {
+        mutate_and_persist(&doc.id, |_| {});
+        return Err(format!(
+            "{name} needs plugin version {min} or newer; this is {}",
+            crate::hooks().plugin_version
+        ));
+    }
+
+    let client_id = resolve_client_id(name, existing_client, &oidc, &doc.scope)?;
+    mutate_and_persist(&doc.id, |e| e.client_id = Some(client_id.clone()));
+
+    let tokens = browser_exchange(&doc, &oidc, &client_id)?;
     if tokens.refresh_token.is_none() {
         log_warn!("{name} issued no refresh token; the sign-in lasts until OBS closes");
     }
 
-    let ingests = match api::list_ingests(&doc.ingests_endpoint, &tokens.access_token) {
+    let ingests = match protocol::list_ingests(&doc.ingests_endpoint, &tokens.access_token) {
         Ok(list) => list,
-        Err(ApiError::Unauthorized) => {
-            log_warn!("{name} rejected the new session");
-            return;
-        }
+        Err(ApiError::Unauthorized) => return Err(format!("{name} rejected the new session")),
         Err(e) => {
-            // The session is good, only this call failed. Refresh picks the
-            // list up.
             log_warn!("Signed in to {name}, but could not load the ingest list: {e}");
             Vec::new()
         }
     };
 
     log_info!("Signed in to {name}; {} ingest(s) available", ingests.len());
-    {
-        let mut reg = registry().lock();
-        if let Some(entry) = reg.by_id.get_mut(&doc.id) {
-            entry.stored.refresh_token = tokens.refresh_token;
-            entry.stored.ingests = ingests;
-            entry.access_token = Some(tokens.access_token);
-        }
-    }
-    persist_entry(&doc.id);
+    let session = match tokens.refresh_token {
+        Some(refresh_token) => Session::Refreshable {
+            refresh_token,
+            access_token: Some(tokens.access_token),
+            ingests,
+        },
+        None => Session::Ephemeral {
+            access_token: tokens.access_token,
+            ingests,
+        },
+    };
+    mutate_and_persist(&doc.id, |e| e.session = session);
+    Ok(())
 }
 
-fn set_client_id(id: &str, client_id: &str) {
-    if let Some(entry) = registry().lock().by_id.get_mut(id) {
-        entry.stored.client_id = Some(client_id.to_owned());
-    }
-}
-
-fn persist_entry(id: &str) {
-    let snapshot = registry().lock().by_id.get(id).map(|e| e.stored.clone());
-    if let Some(stored) = snapshot {
-        persist(&stored);
-    }
-}
-
-/// Drop the session but keep the documents and the client id, so the next
-/// sign-in needs no discovery and no registration.
 fn forget_session(id: &str) {
-    {
-        let mut reg = registry().lock();
-        if let Some(entry) = reg.by_id.get_mut(id) {
-            entry.access_token = None;
-            entry.stored.refresh_token = None;
-            entry.stored.ingests.clear();
-        }
-    }
-    persist_entry(id);
+    mutate_and_persist(id, |e| e.session = Session::SignedOut);
 }
 
-/// A fresh access token, or `Unauthorized` after the session was forgotten.
 fn refresh_access_token(id: &str) -> Result<String, ApiError> {
     let grant = {
         let reg = registry().lock();
         reg.by_id.get(id).and_then(|e| {
             Some((
-                e.stored.oidc.token_endpoint.clone(),
-                e.stored.client_id.clone()?,
-                e.stored.refresh_token.clone()?,
+                e.oidc.token_endpoint.clone(),
+                e.client_id.clone()?,
+                e.session.refresh_token()?.to_owned(),
             ))
         })
     };
@@ -361,35 +386,36 @@ fn refresh_access_token(id: &str) -> Result<String, ApiError> {
     };
     match oauth::refresh(&token_endpoint, &client_id, &refresh_token) {
         Ok(tokens) => {
-            {
-                let mut reg = registry().lock();
-                if let Some(entry) = reg.by_id.get_mut(id) {
-                    entry.access_token = Some(tokens.access_token.clone());
-                    if tokens.refresh_token.is_some() {
-                        entry.stored.refresh_token = tokens.refresh_token;
+            let access = tokens.access_token.clone();
+            mutate_and_persist(id, |e| {
+                if let Session::Refreshable {
+                    refresh_token: rt,
+                    access_token: at,
+                    ..
+                } = &mut e.session
+                {
+                    *at = Some(tokens.access_token);
+                    if let Some(new_rt) = tokens.refresh_token {
+                        *rt = new_rt;
                     }
                 }
-            }
-            persist_entry(id);
-            Ok(tokens.access_token)
+            });
+            Ok(access)
         }
         Err(e) if e.is_invalid_grant() => {
             forget_session(id);
             Err(ApiError::Unauthorized)
         }
-        // A provider that is briefly unreachable is not a lost session.
         Err(e) => Err(ApiError::Http(e.to_string())),
     }
 }
 
-/// Run `f` with a valid access token, refreshing once on a 401. A 401 with a
-/// freshly refreshed token means the session is gone.
 fn with_token<T>(id: &str, f: impl Fn(&str) -> Result<T, ApiError>) -> Result<T, ApiError> {
     let current = registry()
         .lock()
         .by_id
         .get(id)
-        .and_then(|e| e.access_token.clone());
+        .and_then(|e| e.session.access_token().map(str::to_owned));
     let token = match current {
         Some(t) => t,
         None => refresh_access_token(id)?,
@@ -409,7 +435,7 @@ fn with_token<T>(id: &str, f: impl Fn(&str) -> Result<T, ApiError>) -> Result<T,
     }
 }
 
-/// Re-read the ingest list on a thread, then wake the dialogs.
+/// Re-read the ingest list on a background thread, then wake dialogs.
 pub fn refresh(base_url: &str) {
     let Some(base_url) = normalize_base_url(base_url) else {
         return;
@@ -419,30 +445,23 @@ pub fn refresh(base_url: &str) {
             let reg = registry().lock();
             id_for(&reg, &base_url).and_then(|id| {
                 let e = reg.by_id.get(&id)?;
-                Some((
-                    id,
-                    e.stored.doc.name.clone(),
-                    e.stored.doc.ingests_endpoint.clone(),
-                ))
+                Some((id, e.doc.name.clone(), e.doc.ingests_endpoint.clone()))
             })
         };
         let Some((id, name, endpoint)) = target else {
             return;
         };
-        match with_token(&id, |token| api::list_ingests(&endpoint, token)) {
+        match with_token(&id, |token| protocol::list_ingests(&endpoint, token)) {
             Ok(ingests) => {
                 log_info!("Loaded {} ingest(s) from {name}", ingests.len());
-                if let Some(entry) = registry().lock().by_id.get_mut(&id) {
-                    entry.stored.ingests = ingests;
-                }
-                persist_entry(&id);
+                mutate_and_persist(&id, |e| e.session.set_ingests(ingests));
             }
             Err(ApiError::Unauthorized) => {
-                log_warn!("The {name} session has expired; sign in again")
+                log_warn!("The {name} session has expired; sign in again");
             }
             Err(e) => log_warn!("Could not load the ingest list from {name}: {e}"),
         }
-        (hooks::hooks().wake_dialogs)();
+        (crate::hooks().wake_dialogs)();
     });
 }
 
@@ -458,10 +477,10 @@ pub fn sign_out(base_url: &str) {
                 let e = reg.by_id.get(&id)?;
                 Some((
                     id,
-                    e.stored.doc.name.clone(),
-                    e.stored.oidc.revocation_endpoint.clone(),
-                    e.stored.client_id.clone(),
-                    e.stored.refresh_token.clone(),
+                    e.doc.name.clone(),
+                    e.oidc.revocation_endpoint.clone(),
+                    e.client_id.clone(),
+                    e.session.refresh_token().map(str::to_owned),
                 ))
             })
         };
@@ -475,44 +494,27 @@ pub fn sign_out(base_url: &str) {
         }
         forget_session(&id);
         log_info!("Signed out of {name}");
-        (hooks::hooks().wake_dialogs)();
+        (crate::hooks().wake_dialogs)();
     });
 }
 
-#[derive(Debug)]
-pub enum ResolveError {
-    NotSignedIn,
-    Api(ApiError),
-}
-
-impl fmt::Display for ResolveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotSignedIn => f.write_str("not signed in"),
-            Self::Api(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-/// The pull URL for one ingest id. Synchronous: it runs inside the dialog's
-/// modified callback, which has to write the URL into the settings it was
-/// handed before it returns. Bounded by the agent's timeouts, so a dead
-/// provider is a pause of a few seconds, and a refresh on the way adds one
-/// more.
-pub fn resolve(base_url: &str, ingest_id: &str) -> Result<String, ResolveError> {
-    let base_url = normalize_base_url(base_url).ok_or(ResolveError::NotSignedIn)?;
+/// Synchronously resolve the pull URL for `ingest_id`.
+pub fn resolve(base_url: &str, ingest_id: &str) -> Result<String, ApiError> {
+    let base_url = normalize_base_url(base_url).ok_or(ApiError::Unauthorized)?;
     if !valid_ingest_id(ingest_id) {
-        return Err(ResolveError::Api(ApiError::NotFound(String::new())));
+        return Err(ApiError::NotFound(String::new()));
     }
     let target = {
         let reg = registry().lock();
         id_for(&reg, &base_url).and_then(|id| {
             let e = reg.by_id.get(&id)?;
-            let signed_in = e.stored.refresh_token.is_some() || e.access_token.is_some();
-            signed_in.then(|| (id, e.stored.doc.ingests_endpoint.clone()))
+            e.session
+                .is_signed_in()
+                .then(|| (id, e.doc.ingests_endpoint.clone()))
         })
     };
-    let (id, endpoint) = target.ok_or(ResolveError::NotSignedIn)?;
-    with_token(&id, |token| api::resolve_url(&endpoint, ingest_id, token))
-        .map_err(ResolveError::Api)
+    let (id, endpoint) = target.ok_or(ApiError::Unauthorized)?;
+    with_token(&id, |token| {
+        protocol::resolve_url(&endpoint, ingest_id, token)
+    })
 }

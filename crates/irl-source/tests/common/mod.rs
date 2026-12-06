@@ -7,7 +7,12 @@
 //! libobs, which keeps the binaries `scripts/test-with-libobs-shim.sh` links
 //! against its stand-in down to the four functions the shim provides.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::cast_ptr_alignment,
+    reason = "shared test fixture compiled per integration test binary"
+)]
 
 use std::ffi::CString;
 use std::ptr::NonNull;
@@ -39,10 +44,10 @@ pub fn stream_config(low_latency_audio: bool) -> StreamConfig {
 pub fn hot_values(target_ms: i32) -> HotValues {
     HotValues {
         reconnect_delay_s: consts::DEFAULT_RECONNECT_DELAY_S as i32,
-        adaptive_speed: consts::DEFAULT_ADAPTIVE_SPEED,
+        adaptive_speed: consts::DEFAULT_ADAPTIVE_SPEED.into(),
         catchup_percent: consts::DEFAULT_CATCHUP_PERCENT as i32,
-        wait_for_keyframe: consts::DEFAULT_WAIT_FOR_KEYFRAME,
-        clear_on_disconnect: consts::DEFAULT_CLEAR_ON_DISCONNECT,
+        wait_for_keyframe: consts::DEFAULT_WAIT_FOR_KEYFRAME.into(),
+        clear_on_disconnect: consts::DEFAULT_CLEAR_ON_DISCONNECT.into(),
         watermarks: Watermarks::derive(target_ms),
     }
 }

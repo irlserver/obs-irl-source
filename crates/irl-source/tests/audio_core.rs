@@ -5,15 +5,22 @@
 //! and reads a test-owned clock instead of `os_gettime_ns`. The `SourceHandle`
 //! in `Shared` is never dereferenced by these paths.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::fn_params_excessive_bools,
+    clippy::cast_ptr_alignment,
+    reason = "integration test harness"
+)]
+
 mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use irl_core::{AudioBuffer, consts};
+use irl_core::{AudioBuffer, AudioFormat, consts};
 use obs_irl_source::audio::AudioPump;
 use obs_irl_source::receiver::ReceiverFlags;
-use obs_irl_source::receiver::audio_in::AudioIntake;
+use obs_irl_source::receiver::audio_in::{AudioFrameMeta, AudioIntake};
 use obs_irl_source::shared::Shared;
 
 use common::{CHANNELS, CHUNK_FRAMES, CHUNK_NS, RATE, Recorder};
@@ -22,13 +29,14 @@ use common::{CHANNELS, CHUNK_FRAMES, CHUNK_NS, RATE, Recorder};
 
 fn make_shared(low_latency: bool, adaptive: bool) -> Arc<Shared> {
     let mut hot = common::hot_values(120);
-    hot.adaptive_speed = adaptive;
+    hot.adaptive_speed = adaptive.into();
     common::shared(common::stream_config(low_latency), hot)
 }
 
 /// A configured jitter buffer and a pump wired to `clock` and `recorder`.
 fn make_pump(shared: &Arc<Shared>, clock: &Arc<AtomicU64>, recorder: &Recorder) -> AudioPump {
-    *shared.audio_buf() = Some(AudioBuffer::new(RATE, CHANNELS, 4, 120, 60, 320));
+    let fmt = AudioFormat::new(RATE, CHANNELS).unwrap();
+    *shared.audio_buf() = Some(AudioBuffer::new(fmt, 120, 320));
     shared.audio_state().decoded_frame_samples = CHUNK_FRAMES;
 
     let clock = Arc::clone(clock);
@@ -51,15 +59,12 @@ fn harness(
 
 /// Append one 20 ms chunk of constant-valued PCM at `pts_ns`.
 fn write_chunk(shared: &Shared, pts_ns: i64, value: f32) {
-    let mut bytes = Vec::with_capacity((CHUNK_FRAMES * CHANNELS) as usize * 4);
-    for _ in 0..CHUNK_FRAMES * CHANNELS {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
+    let samples = vec![value; (CHUNK_FRAMES * CHANNELS) as usize];
     shared
         .audio_buf()
         .as_mut()
         .unwrap()
-        .write_pts(&bytes, pts_ns);
+        .write_pts(&samples, pts_ns);
 }
 
 /// Append `count` consecutive chunks of `value`, starting at `*pts_ns` and
@@ -72,7 +77,10 @@ fn write_chunks(shared: &Shared, pts_ns: &mut i64, count: usize, value: f32) {
 }
 
 fn fill_ms(shared: &Shared) -> i32 {
-    shared.audio_buf().as_ref().map_or(0, |b| b.fill_ms())
+    shared
+        .audio_buf()
+        .as_ref()
+        .map_or(0, irl_core::AudioBuffer::fill_ms)
 }
 
 /// `anchor + round(samples * 1e9 / rate)`: the pure sample-counter clock the
@@ -124,7 +132,15 @@ fn planar_aac_samples_follow_the_video_playout_mapping() {
                 10_000_000_000 + first_sample as u64 * 1_000_000_000 / rate as u64,
                 Relaxed,
             );
-            intake.handle_frame(&shared, &mut flags, &frame, tb, clock.load(Relaxed));
+            intake.handle_frame(
+                &shared,
+                &mut flags,
+                &frame,
+                AudioFrameMeta {
+                    tb,
+                    received_ns: clock.load(Relaxed),
+                },
+            );
 
             while pump.pump_once() {
                 let Some(out) = recorder.emitted.lock().pop() else {
@@ -210,8 +226,9 @@ fn disconnect_fade_does_not_submit_stale_audio() {
             let shared = make_shared(false, true);
             let recorder = Recorder::with_samples();
             let now = 10_000_000_000;
-            *shared.audio_buf() = Some(AudioBuffer::new(rate, CHANNELS, 4, 120, 60, 320));
-            let data = vec![0u8; rate as usize / 10 * CHANNELS as usize * 4];
+            let fmt = AudioFormat::new(rate, CHANNELS).unwrap();
+            *shared.audio_buf() = Some(AudioBuffer::new(fmt, 120, 320));
+            let data = vec![0.0f32; rate as usize / 10 * CHANNELS as usize];
             shared
                 .audio_buf()
                 .as_mut()
@@ -528,7 +545,8 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
     let clock = Arc::new(AtomicU64::new(1_000_000_000));
     let recorder = Recorder::with_samples();
 
-    *shared.audio_buf() = Some(AudioBuffer::new(RATE, CHANNELS, 4, 120, 60, 320));
+    let fmt = AudioFormat::new(RATE, CHANNELS).unwrap();
+    *shared.audio_buf() = Some(AudioBuffer::new(fmt, 120, 320));
     shared.audio_state().decoded_frame_samples = AAC_FRAMES as i32;
     let mut pump = {
         let ns = Arc::clone(&clock);
@@ -543,11 +561,12 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
 
     let mut pts_ns = 0i64;
     let write = |shared: &Shared, pts: &mut i64| {
-        let mut bytes = Vec::with_capacity(AAC_FRAMES * CHANNELS as usize * 4);
-        for _ in 0..AAC_FRAMES * CHANNELS as usize {
-            bytes.extend_from_slice(&0.1f32.to_le_bytes());
-        }
-        shared.audio_buf().as_mut().unwrap().write_pts(&bytes, *pts);
+        let samples = vec![0.1f32; AAC_FRAMES * CHANNELS as usize];
+        shared
+            .audio_buf()
+            .as_mut()
+            .unwrap()
+            .write_pts(&samples, *pts);
         *pts += AAC_NS as i64;
     };
 
@@ -598,7 +617,15 @@ fn intake_discards_warmup_then_buffers_decoded_audio() {
     let frames = 20;
     for i in 0..frames {
         let frame = audio_frame(i * CHUNK_FRAMES as i64, 0.75);
-        intake.handle_frame(&shared, &mut flags, &frame, tb, (i * 20) as u64 * 1_000_000);
+        intake.handle_frame(
+            &shared,
+            &mut flags,
+            &frame,
+            AudioFrameMeta {
+                tb,
+                received_ns: (i * 20) as u64 * 1_000_000,
+            },
+        );
     }
 
     // The first IRL_STARTUP_AUDIO_WARMUP_MS (150 ms) is decoder warm-up and
@@ -613,13 +640,13 @@ fn intake_discards_warmup_then_buffers_decoded_audio() {
     assert_eq!(state.decoded_frame_samples, CHUNK_FRAMES);
     assert_eq!(
         state.latest_audio_stream_pts_ns,
-        (frames - 1) * CHUNK_NS as i64
+        Some((frames - 1) * CHUNK_NS as i64)
     );
 
     let buf = shared.audio_buf();
     let buf = buf.as_ref().unwrap();
-    assert_eq!(buf.sample_rate(), RATE);
-    assert_eq!(buf.channels(), CHANNELS);
+    assert_eq!(buf.format().rate() as i32, RATE);
+    assert_eq!(buf.format().channels() as i32, CHANNELS);
 }
 
 /// One interleaved-float audio frame, as an AAC/Opus decoder would hand it

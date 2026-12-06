@@ -113,7 +113,7 @@ unsafe fn format_line(avcl: *mut c_void, level: c_int, fmt: *const c_char, vl: V
             vl,
             line.as_mut_ptr(),
             LINE_MAX as c_int,
-            &mut print_prefix,
+            &raw mut print_prefix,
         );
     }
 
