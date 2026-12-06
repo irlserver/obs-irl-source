@@ -26,7 +26,7 @@ jobs:
     # binary linked against 26.04's glibc 2.43 fails there with
     # "version `GLIBC_2.43' not found" (see #29). 22.04's glibc 2.35 runs on
     # every newer glibc, so one artifact covers system OBS and Flatpak.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2204
     steps:
       - uses: useblacksmith/checkout@v1
 
