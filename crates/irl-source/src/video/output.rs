@@ -1,56 +1,22 @@
-//! HW transfer, format mapping, OBS output.
-//!
-//! Everything here belongs to the video thread, so it is written as methods on
-//! [`VideoThread`], plus the pure mapping helpers, which stay free functions so
-//! tests can table them.
+//! HW transfer, pixel/colour format mapping, timestamp mapping, and OBS output.
 
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::sys::{AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 use ffmpeg::{AVPixelFormat, Frame, FramePool, Scaler};
-use irl_core::{consts, video_time};
+use irl_core::{consts, timing};
 use obs::{ColorRange, ColorSpace, VideoFormat, VideoFrame};
 
-use crate::video::thread::VideoThread;
+use crate::video::thread::{CachedOffset, FallbackAnchor, TransferPool, VideoThread};
 
-/// `AV_NUM_DATA_POINTERS` and libobs's `MAX_AV_PLANES`; both are 8.
 const MAX_PLANES: usize = 8;
+type PlaneSlice<'a> = (&'a [u8], u32);
 
-/* ── swscale backend selection ────────────────────────────── */
-
-/// `IRL_SWS_UNSTABLE`, read and logged once: on when set, non-empty and not
-/// starting with `0`.
-///
-/// FFmpeg 9.0's op-chain backends are reachable only through the dynamic API
-/// (`sws_alloc_context` with no `sws_init_context`, driven by
-/// `sws_scale_frame`), which is what [`Scaler`] uses; `SWS_UNSTABLE` makes it
-/// prefer them. Every format OBS makes us convert is subsampled, which the op
-/// chain declines in 9.0, so the legacy pass runs anyway and the flag defaults
-/// off.
-fn sws_unstable() -> bool {
-    static UNSTABLE: OnceLock<bool> = OnceLock::new();
-    *UNSTABLE.get_or_init(|| {
-        let on = std::env::var_os("IRL_SWS_UNSTABLE")
-            .map(|value| {
-                let value = value.to_string_lossy().into_owned();
-                !value.is_empty() && !value.starts_with('0')
-            })
-            .unwrap_or(false);
-        irl_info!(
-            "swscale backend: {}",
-            if on {
-                "experimental (IRL_SWS_UNSTABLE=1)"
-            } else {
-                "legacy"
-            }
-        );
-        on
-    })
-}
-
-/* ── Format mapping ───────────────────────────────────────── */
-
+#[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "maps only the OBS-supported subset of FFmpeg's ~200 pixel formats"
+)]
 pub fn avpixfmt_to_obs(fmt: AVPixelFormat) -> VideoFormat {
     use AVPixelFormat as F;
     match fmt {
@@ -68,10 +34,13 @@ pub fn avpixfmt_to_obs(fmt: AVPixelFormat) -> VideoFormat {
     }
 }
 
-/// BT.2020 splits into HLG and PQ on the transfer function alone.
+#[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "maps only the OBS-supported subset of FFmpeg's AVColorSpace variants"
+)]
 pub fn convert_color_space(cs: AVColorSpace, trc: AVColorTransferCharacteristic) -> ColorSpace {
     match cs {
-        AVColorSpace::AVCOL_SPC_BT709 => ColorSpace::Bt709,
         AVColorSpace::AVCOL_SPC_SMPTE170M | AVColorSpace::AVCOL_SPC_BT470BG => ColorSpace::Bt601,
         AVColorSpace::AVCOL_SPC_BT2020_NCL | AVColorSpace::AVCOL_SPC_BT2020_CL => {
             if trc == AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 {
@@ -84,6 +53,7 @@ pub fn convert_color_space(cs: AVColorSpace, trc: AVColorTransferCharacteristic)
     }
 }
 
+#[must_use]
 pub fn convert_color_range(range: AVColorRange) -> ColorRange {
     if range == AVColorRange::AVCOL_RANGE_JPEG {
         ColorRange::Full
@@ -93,49 +63,30 @@ pub fn convert_color_range(range: AVColorRange) -> ColorRange {
 }
 
 impl VideoThread {
-    /* ── Transfer to system memory ────────────────────────── */
-
-    /// A system-memory frame comes back as a new reference (no copy). A
-    /// hardware frame is copied out exactly once, into a buffer recycled
-    /// through [`FramePool`]: `av_hwframe_map` would keep the decoder surface
-    /// pinned for the whole output lead and exhaust the pool within a few
-    /// frames, and letting `av_hwframe_transfer_data` allocate costs a
-    /// frame-sized malloc/free per frame (page zeroing plus thousands of soft
-    /// faults per 4K frame).
-    // The `&mut self` is the transfer pool and its broken latch, not a
-    // conversion of the receiver.
-    #[allow(clippy::wrong_self_convention)]
+    /// Reference a system-memory frame, or copy a hardware frame out via the pool.
     pub fn to_sysmem(&mut self, frame: &Frame) -> Option<Frame> {
         if !frame.is_hw() {
-            // Already system memory: take a reference so the pacing queue owns
-            // its entries uniformly.
             return frame.new_ref().ok();
         }
-
-        let mut out = self.pooled_transfer(frame);
-        if out.is_none() {
-            out = ffmpeg::hwframe_transfer_new(frame).ok();
-        }
-        let mut out = out?;
+        let mut out = self
+            .pooled_transfer(frame)
+            .or_else(|| ffmpeg::hwframe_transfer_new(frame).ok())?;
         out.copy_video_props_from(frame);
         Some(out)
     }
 
-    /// The pooled half of the transfer. `None` means "let FFmpeg allocate the
-    /// destination instead".
     fn pooled_transfer(&mut self, frame: &Frame) -> Option<Frame> {
-        if self.xfer_pool_broken {
+        let TransferPool::Active(slot) = &mut self.xfer_pool else {
             return None;
-        }
+        };
         let sw_fmt = frame.hw_sw_format()?;
         let (width, height) = (frame.width(), frame.height());
 
-        if !self
-            .xfer_pool
+        if !slot
             .as_ref()
             .is_some_and(|pool| pool.matches(sw_fmt, width, height))
         {
-            self.xfer_pool = None;
+            *slot = None;
             let (pool, size) = FramePool::new(sw_fmt, width, height).ok()?;
             let (padded_w, padded_h) = pool.dimensions();
             irl_info!(
@@ -145,77 +96,52 @@ impl VideoThread {
                 sw_fmt as i32,
                 size as f64 / (1024.0 * 1024.0)
             );
-            self.xfer_pool = Some(pool);
+            *slot = Some(pool);
         }
 
-        let mut dst = self.xfer_pool.as_ref()?.acquire().ok()?;
+        let mut dst = slot.as_ref()?.acquire().ok()?;
         if ffmpeg::hwframe_transfer_into(&mut dst, frame).is_err() {
-            // This backend refuses a caller-allocated destination; stop
-            // offering one.
-            self.xfer_pool_broken = true;
-            self.xfer_pool = None;
+            self.xfer_pool = TransferPool::Disabled;
             irl_warn!("Pooled hw frame transfer rejected; falling back to per-frame allocation");
             return None;
         }
-        // Undo the 16-alignment padding: OBS must see the display size, not
-        // the surface size.
         dst.set_display_size(width, height);
         Some(dst)
     }
 
-    /* ── Timestamp mapping ────────────────────────────────── */
-
-    /// The OBS timestamp a freshly transferred frame is scheduled for: its
-    /// [`Self::base_due`] plus the video delay that implies.
+    /// OBS timestamp a freshly transferred frame is scheduled for (base + delay floor).
     pub fn due_time(&mut self, frame: &Frame) -> u64 {
         let base_ns = self.base_due(frame);
         self.delay.due_ns(frame.pts(), base_ns)
     }
 
-    /// The OBS timestamp a frame is due at before the video delay.
-    ///
-    /// While audio is playing, queued audio is the master playout clock: video
-    /// PTS maps through the same stream-PTS → OBS-clock offset as the latest
-    /// chunk handed to OBS, which keeps lip sync stable across buffering and
-    /// speed changes. Without that mapping it falls back to the video-only
-    /// wall-clock anchor.
+    /// Undelayed OBS due time: audio playout mapping when present, else video-only fallback.
     pub fn base_due(&mut self, frame: &Frame) -> u64 {
-        // `frame.pts()` is already in nanoseconds: intake rescales it with the
-        // time base captured at stream open, because the video thread must not
-        // touch the format context (it can be freed mid-reconnect).
         let pts_ns = frame.pts();
         let now = self.now_ns();
-
         let (mapping, startup_warmup_ms) = {
             let state = self.shared.audio_state();
             (state.playout_mapping(), state.startup_warmup_remaining_ms)
         };
-
-        // No audio-stream test: a published mapping already implies the pump
-        // handed OBS a real chunk, so it implies the audio stream.
         if let Some(mapped) = mapping.map(pts_ns) {
             return mapped;
         }
 
-        // `conn.video_ts_init` is the authority here: it is cleared on a
-        // resolution change and on every new connection
-        // (`prepare_new_connection` / `reset_stream_timing_state`), so a
-        // cleared flag means "re-anchor now" even though the private anchors
-        // below still hold the previous connection's epoch. This is the only
-        // place that sets it.
-        if !self.ts_init || !self.shared.conn.video_ts_init.load(Relaxed) {
-            self.sys_base = now;
-            self.pts_base = pts_ns;
-            self.ts_init = true;
+        let anchor = if self.shared.conn.video_ts_init.load(Relaxed)
+            && let Some(a) = self.fallback_anchor
+        {
+            a
+        } else {
+            let a = FallbackAnchor {
+                sys_base: now,
+                pts_base: pts_ns,
+            };
+            self.fallback_anchor = Some(a);
             self.shared.conn.video_ts_init.store(true, Relaxed);
-        }
+            a
+        };
 
-        let computed = video_time::fallback_anchor(pts_ns, self.pts_base, self.sys_base, now);
-
-        // Audio that is coming but not mapped yet will play its Target
-        // Buffer (and whatever is left of the warm-up) after it arrives. The
-        // mapping cannot stand in for "there is audio" here, so this reads
-        // the flag the receiver publishes.
+        let computed = timing::fallback_anchor(pts_ns, anchor.pts_base, anchor.sys_base, now);
         if !self.shared.flags.audio_present.load(Relaxed) {
             return computed;
         }
@@ -226,80 +152,50 @@ impl VideoThread {
         computed + audio_lead_ms.max(0) as u64 * 1_000_000
     }
 
-    /// Whether audio has published a playout mapping at all — the same test
-    /// [`Self::due_time`] makes, without the hold [`Self::playout_offset`]
-    /// applies after one goes away. The anchor logic needs the live answer:
-    /// a held offset belongs to audio that has stopped, and anchoring on it
-    /// would be anchoring on a guess.
+    #[must_use]
     pub fn mapping_published(&self) -> bool {
         self.shared.audio_state().playout_mapping().is_published()
     }
 
-    /// The current stream-PTS → OBS-clock offset, for re-deriving the due time
-    /// of frames already queued.
-    ///
-    /// Free of the side effects in [`Self::due_time`]: the fallback anchor
-    /// belongs to a frame arriving, and running it for every queued frame
-    /// would report the queue rather than the stream. `None` when there is no
-    /// audio to slave to, or when the mapping has been gone long enough that
-    /// holding it would be a guess; the caller then keeps the due times the
-    /// frames arrived with.
+    /// Current stream-PTS → OBS-clock offset (held briefly across transient clears).
     pub fn playout_offset(&mut self) -> Option<i64> {
-        let offset_ns = self.shared.audio_state().playout_mapping().offset_ns();
         let now = self.now_ns();
-
-        if let Some(offset_ns) = offset_ns {
-            self.playout_offset_ns = offset_ns;
-            self.playout_offset_time_ns = now;
-        } else if self.playout_offset_time_ns == 0
-            || now.saturating_sub(self.playout_offset_time_ns) > consts::VIDEO_OFFSET_HOLD_NS
-        {
-            return None;
+        if let Some(offset_ns) = self.shared.audio_state().playout_mapping().offset_ns() {
+            self.playout_offset = Some(CachedOffset {
+                offset_ns,
+                at_ns: now,
+            });
+            return Some(offset_ns);
         }
-
-        Some(self.playout_offset_ns)
+        self.playout_offset
+            .filter(|c| now.saturating_sub(c.at_ns) <= consts::VIDEO_OFFSET_HOLD_NS)
+            .map(|c| c.offset_ns)
     }
 
-    /* ── Output ───────────────────────────────────────────── */
-
-    /// Hand a system-memory frame to OBS with the timestamp pacing scheduled
-    /// it for.
-    ///
-    /// A directly supported format lends its planes to libobs, which copies
-    /// them inside `obs_source_output_video`, so this path makes no copy of its
-    /// own. Anything else (an unmapped pixel format, or the bottom-up layout
-    /// OBS's async path cannot express, which `Frame::plane` reports as no
-    /// plane) goes through swscale into the persistent NV12 scratch.
-    ///
-    /// Returns whether the frame reached libobs. A conversion that fails
-    /// submits nothing, and the caller needs to know: libobs's play head is
-    /// only anchored by a frame it actually received.
+    /// Hand a system-memory frame to OBS (zero-copy when OBS supports the format, else swscale → NV12).
     pub fn output_frame(&mut self, frame: &Frame, timestamp: u64) -> bool {
-        let (width, height) = (frame.width(), frame.height());
         let colors = frame.colorimetry();
         let cs = convert_color_space(colors.colorspace, colors.color_trc);
         let range = convert_color_range(colors.color_range);
 
         let obs_fmt = avpixfmt_to_obs(frame.pix_fmt());
         let planes = frame.plane_count().min(MAX_PLANES);
-        let mut lent: [Option<(&[u8], u32)>; MAX_PLANES] = [None; MAX_PLANES];
-        let mut direct = obs_fmt != VideoFormat::None && planes > 0;
-        if direct {
-            for (index, slot) in lent.iter_mut().enumerate().take(planes) {
-                match frame.plane(index) {
-                    Some(data) => *slot = Some((data, frame.plane_linesize(index) as u32)),
-                    None => {
-                        direct = false;
-                        break;
-                    }
-                }
-            }
-        }
+        let mut lent: [Option<PlaneSlice<'_>>; MAX_PLANES] = [None; MAX_PLANES];
+        let direct = obs_fmt != VideoFormat::None
+            && planes > 0
+            && (0..planes).all(|i| {
+                let Some(data) = frame.plane(i) else {
+                    return false;
+                };
+                lent[i] = Some((data, frame.plane_linesize(i) as u32));
+                true
+            });
 
         if direct {
-            let mut obs_frame = VideoFrame::new(width as u32, height as u32, obs_fmt)
-                .timestamp(timestamp)
-                .colorimetry(cs, range);
+            let mut obs_frame =
+                VideoFrame::new(frame.width() as u32, frame.height() as u32, obs_fmt)
+                    .timestamp(timestamp)
+                    .colorimetry(cs, range);
             for (index, plane) in lent.iter().enumerate() {
                 if let Some((data, linesize)) = *plane {
                     obs_frame = obs_frame.plane(index, data, linesize);
@@ -308,11 +204,9 @@ impl VideoThread {
             self.sink.output_video(&obs_frame);
             return true;
         }
-
         self.output_frame_via_nv12(frame, timestamp, cs, range)
     }
 
-    /// The swscale half of [`Self::output_frame`].
     fn output_frame_via_nv12(
         &mut self,
         frame: &Frame,
@@ -325,34 +219,22 @@ impl VideoThread {
             return false;
         }
         let pix_fmt = frame.pix_fmt();
-
         if self.sws_src != Some((width, height, pix_fmt)) {
             irl_info!(
-                "Converting pixel format {} to NV12 via swscale ({}x{})",
-                pix_fmt as i32,
-                width,
-                height
+                "Converting pixel format {} to NV12 via swscale ({width}x{height})",
+                pix_fmt as i32
             );
             self.sws_src = Some((width, height, pix_fmt));
         }
 
-        // Stride is the display width. The chroma plane has `ceil(height / 2)`
-        // rows, which is what `scale_into_nv12` validates.
         let stride = width as usize;
         let y_size = stride * height as usize;
-        let uv_size = stride * (height as usize).div_ceil(2);
-        let need = y_size + uv_size;
+        let need = y_size + stride * (height as usize).div_ceil(2);
         if self.nv12_scratch.len() < need {
-            // Grown, never shrunk: a resolution change downwards keeps the
-            // buffer rather than churning the allocator.
             self.nv12_scratch.resize(need, 0);
         }
 
-        let scaler = match self
-            .scaler
-            .take()
-            .map_or_else(|| Scaler::new(sws_unstable()), Ok)
-        {
+        let scaler = match self.scaler.take().map_or_else(Scaler::new, Ok) {
             Ok(scaler) => self.scaler.insert(scaler),
             Err(err) => {
                 irl_warn!("swscale conversion failed: {err}");

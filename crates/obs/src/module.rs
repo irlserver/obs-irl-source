@@ -104,7 +104,10 @@ unsafe fn take_bmalloc_path(raw: *mut c_char) -> Option<PathBuf> {
 /// export; there is no other caller, and libobs always hands over a
 /// NUL-terminated string it owns for the duration of the call. Wrapping it in
 /// `&CStr` here would only move the same assumption one frame outward.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "called solely from obs_module_set_locale export with libobs-owned C string"
+)]
 pub fn set_locale(default_locale: &'static CStr, locale: *const c_char) {
     // SAFETY: mirrors the C macro body. `swap` first so no other thread can
     // observe the old lookup after it is destroyed; libobs only ever calls
@@ -135,7 +138,10 @@ pub fn free_locale() {
 /// The two raw pointers come straight from libobs's own call into the module
 /// export, so they are a NUL-terminated key and a writable out-parameter by
 /// construction; there is no other caller.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "called solely from obs_module_get_string export with libobs-owned pointers"
+)]
 pub fn get_string(key: *const c_char, out: *mut *const c_char) -> bool {
     let lookup = LOOKUP.load(Ordering::Acquire);
     // SAFETY: `text_lookup_getstr` tolerates a NULL lookup (it is the C

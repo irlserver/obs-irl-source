@@ -22,7 +22,8 @@
 //! settling versus limit-cycling, and whether a transient leaks into the trim.
 
 use irl_core::{
-    SpeedCarry, SpeedController, SpeedInputs, SpeedTrim, Watermarks, catchup_speed_max, consts,
+    SpeedCarry, SpeedController, SpeedInputs, SpeedMode, SpeedTrim, Watermarks, catchup_speed_max,
+    consts,
 };
 
 /// One pump cycle is one decoded audio chunk: 1024 frames at 48 kHz.
@@ -64,10 +65,10 @@ impl Loop {
             self.fill_ms as i32,
             &mut self.trim,
             SpeedInputs {
-                wm: self.wm,
-                adaptive: true,
-                low_latency: false,
-                max_speed: self.max_speed,
+                mode: SpeedMode::Buffered {
+                    wm: self.wm,
+                    max_speed: self.max_speed,
+                },
                 now_us: T0 + self.step * DT_US,
                 recovery_active: recovery,
             },
@@ -144,6 +145,53 @@ fn applied_speed(requested: f32, n: i32, chunks: i32) -> f64 {
     (n as i64 * chunks as i64) as f64 / out as f64
 }
 
+fn run_target_sweep() -> u32 {
+    let mut fails = 0u32;
+    println!("target sweep, sender +0.3%, trim on, 400s");
+    for target in [40, 80, 120, 300, 500, 2000, consts::BUFFER_TARGET_MAX_MS] {
+        let mut s = Loop::new(target, true);
+        s.run(1.003, 300.0, false);
+
+        let (mut peak, mut trough) = (s.fill_ms, s.fill_ms);
+        for _ in 0..(100.0 / DT) as u64 {
+            s.tick(1.003, false);
+            peak = peak.max(s.fill_ms);
+            trough = trough.min(s.fill_ms);
+        }
+        let settled = peak - trough < 5.0;
+        fails += u32::from(!settled);
+        println!(
+            "    target {target:4}ms  fill {:6.1}ms (err {:+5.1})  trim {:+.4}%  swing {:.1}ms  {}",
+            s.fill_ms,
+            s.err_ms(),
+            s.trim.value() * 100.0,
+            peak - trough,
+            if settled { "settled" } else { "OSCILLATING" },
+        );
+    }
+    fails
+}
+
+fn run_applied_speed_check() -> u32 {
+    let mut fails = 0u32;
+    println!("applied vs requested speed (1024-frame chunks)");
+    for req in [
+        1.0f32, 1.0002, 1.0005, 1.001, 1.002, 1.005, 1.01, 0.9995, 0.998, 0.99,
+    ] {
+        let got = applied_speed(req, 1024, 4000);
+        let err = (got - req as f64) * 100.0;
+        let bad = err.abs() > 0.005;
+        fails += u32::from(bad);
+        println!(
+            "    req {:+7.4}%  applied {:+7.4}%  err {err:+7.4}%  {}",
+            (req as f64 - 1.0) * 100.0,
+            (got - 1.0) * 100.0,
+            if bad { "FAIL" } else { "ok" },
+        );
+    }
+    fails
+}
+
 fn main() -> std::process::ExitCode {
     let mut fails = 0u32;
 
@@ -179,56 +227,8 @@ fn main() -> std::process::ExitCode {
     println!("anti-windup");
     fails += stall(false);
     fails += stall(true);
-
-    // The trim must not oscillate at any supported buffer target: the ramp's
-    // slopes change with min_ms/max_ms, and with them the damping the trim
-    // relies on. Up to the Target Buffer ceiling — a large target widens the
-    // ramp span, which lowers the proportional gain, and the trim has to hold
-    // the level anyway.
-    println!("target sweep, sender +0.3%, trim on, 400s");
-    for target in [40, 80, 120, 300, 500, 2000, consts::BUFFER_TARGET_MAX_MS] {
-        let mut s = Loop::new(target, true);
-        s.run(1.003, 300.0, false);
-
-        let (mut peak, mut trough) = (s.fill_ms, s.fill_ms);
-        for _ in 0..(100.0 / DT) as u64 {
-            s.tick(1.003, false);
-            peak = peak.max(s.fill_ms);
-            trough = trough.min(s.fill_ms);
-        }
-        let settled = peak - trough < 5.0;
-        fails += u32::from(!settled);
-        println!(
-            "    target {target:4}ms  fill {:6.1}ms (err {:+5.1})  trim {:+.4}%  swing {:.1}ms  {}",
-            s.fill_ms,
-            s.err_ms(),
-            s.trim.value() * 100.0,
-            peak - trough,
-            if settled { "settled" } else { "OSCILLATING" },
-        );
-    }
-
-    // How faithfully the requested speed is actually applied. The resampler is
-    // driven in whole samples per chunk, so rounding each chunk independently
-    // quantises the applied speed to multiples of 1/in_frames (~0.1 % at
-    // 1024), the region the deadband slope and the trim live in; `SpeedCarry`
-    // carries the fractional remainder so the request is neither discarded
-    // nor doubled.
-    println!("applied vs requested speed (1024-frame chunks)");
-    for req in [
-        1.0f32, 1.0002, 1.0005, 1.001, 1.002, 1.005, 1.01, 0.9995, 0.998, 0.99,
-    ] {
-        let got = applied_speed(req, 1024, 4000);
-        let err = (got - req as f64) * 100.0;
-        let bad = err.abs() > 0.005;
-        fails += u32::from(bad);
-        println!(
-            "    req {:+7.4}%  applied {:+7.4}%  err {err:+7.4}%  {}",
-            (req as f64 - 1.0) * 100.0,
-            (got - 1.0) * 100.0,
-            if bad { "FAIL" } else { "ok" },
-        );
-    }
+    fails += run_target_sweep();
+    fails += run_applied_speed_check();
 
     if fails > 0 {
         println!("FAILURES");

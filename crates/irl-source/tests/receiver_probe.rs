@@ -61,7 +61,7 @@ fn forced_nvdec_probes_cuda_and_nothing_else() {
 
 /// Every CUDA pixel format the real H.264 decoder declares through the
 /// `hw_device_ctx` method — the set `pick_cuda_format` is allowed to return.
-fn cuda_formats(codec: &Codec) -> Vec<AVPixelFormat> {
+fn cuda_formats(codec: Codec) -> Vec<AVPixelFormat> {
     codec
         .hw_configs()
         .into_iter()
@@ -80,30 +80,30 @@ fn nvdec_format_selection_skips_software_formats() {
 
     // Never a software format, whatever the build offers.
     assert_eq!(
-        probe::pick_cuda_format(&codec, &[AVPixelFormat::AV_PIX_FMT_YUV420P]),
+        probe::pick_cuda_format(codec, &[AVPixelFormat::AV_PIX_FMT_YUV420P]),
         AVPixelFormat::AV_PIX_FMT_NONE
     );
     assert_eq!(
-        probe::pick_cuda_format(&codec, &[]),
+        probe::pick_cuda_format(codec, &[]),
         AVPixelFormat::AV_PIX_FMT_NONE
     );
 
-    match cuda_formats(&codec).first().copied() {
+    match cuda_formats(codec).first().copied() {
         Some(cuda) => {
             // The CUDA format wins even when a software format is offered
             // first: the first *offered* format that any CUDA config declares
             // is returned.
             assert_eq!(
-                probe::pick_cuda_format(&codec, &[AVPixelFormat::AV_PIX_FMT_YUV420P, cuda]),
+                probe::pick_cuda_format(codec, &[AVPixelFormat::AV_PIX_FMT_YUV420P, cuda]),
                 cuda
             );
-            assert_eq!(probe::pick_cuda_format(&codec, &[cuda]), cuda);
+            assert_eq!(probe::pick_cuda_format(codec, &[cuda]), cuda);
         }
         None => {
             // No CUDA support compiled in: forced NVDEC must fail the open
             // rather than silently decode in software.
             assert_eq!(
-                probe::pick_cuda_format(&codec, &[AVPixelFormat::AV_PIX_FMT_CUDA]),
+                probe::pick_cuda_format(codec, &[AVPixelFormat::AV_PIX_FMT_CUDA]),
                 AVPixelFormat::AV_PIX_FMT_NONE
             );
         }

@@ -15,10 +15,9 @@
 //! Nothing here calls `pthread_*` or needs w32-pthreads, which collides with
 //! librist's pthread shim on MSVC.
 
-#![allow(
+#![expect(
     non_camel_case_types,
-    non_upper_case_globals,
-    clippy::missing_safety_doc
+    reason = "hand-written C ABI declarations mirroring libobs headers"
 )]
 
 use core::ffi::{c_char, c_int, c_long, c_void};
@@ -251,15 +250,6 @@ pub enum video_range_type {
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum video_trc {
-    VIDEO_TRC_DEFAULT = 0,
-    VIDEO_TRC_SRGB = 1,
-    VIDEO_TRC_PQ = 2,
-    VIDEO_TRC_HLG = 3,
-}
-
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum speaker_layout {
     SPEAKERS_UNKNOWN = 0,
     SPEAKERS_MONO = 1,
@@ -311,6 +301,17 @@ pub type obs_property_modified_t = Option<
         props: *mut obs_properties_t,
         property: *mut obs_property_t,
         settings: *mut obs_data_t,
+    ) -> bool,
+>;
+
+pub type audio_render_fn = Option<
+    unsafe extern "C" fn(
+        data: *mut c_void,
+        ts_out: *mut u64,
+        audio_output: *mut c_void,
+        mixers: u32,
+        channels: usize,
+        sample_rate: usize,
     ) -> bool,
 >;
 
@@ -383,16 +384,7 @@ pub struct obs_source_info {
     pub filter_remove: Option<unsafe extern "C" fn(data: *mut c_void, source: *mut obs_source_t)>,
     pub type_data: *mut c_void,
     pub free_type_data: Option<unsafe extern "C" fn(type_data: *mut c_void)>,
-    pub audio_render: Option<
-        unsafe extern "C" fn(
-            data: *mut c_void,
-            ts_out: *mut u64,
-            audio_output: *mut c_void,
-            mixers: u32,
-            channels: usize,
-            sample_rate: usize,
-        ) -> bool,
-    >,
+    pub audio_render: audio_render_fn,
     pub enum_all_sources: Option<
         unsafe extern "C" fn(
             data: *mut c_void,
@@ -437,6 +429,14 @@ pub struct obs_source_info {
         ) -> gs_color_space,
     >,
     pub filter_add: Option<unsafe extern "C" fn(data: *mut c_void, source: *mut obs_source_t)>,
+}
+
+impl Default for obs_source_info {
+    fn default() -> Self {
+        // SAFETY: Every field is a pointer, integer, `Option<fn>`, or C enum whose
+        // discriminant 0 is a valid variant (`OBS_SOURCE_TYPE_INPUT`, `OBS_ICON_TYPE_UNKNOWN`).
+        unsafe { core::mem::zeroed() }
+    }
 }
 
 /// `struct obs_source_frame` (obs.h). Passed by pointer to
@@ -523,13 +523,13 @@ pub struct obs_video_info {
 #[repr(C)]
 pub struct obs_video_info_slack {
     pub ovi: obs_video_info,
-    pub _slack: [u8; 64],
+    pub slack: [u8; 64],
 }
 
 #[repr(C)]
 pub struct obs_transform_info_slack {
     pub info: obs_transform_info,
-    pub _slack: [u8; 64],
+    pub slack: [u8; 64],
 }
 
 /// `struct calldata` (callback/calldata.h). The header's `static inline`
@@ -760,11 +760,6 @@ unsafe extern "C" {
         in_: *const c_void,
         new_size: usize,
     );
-    pub fn calldata_get_string(
-        data: *const calldata_t,
-        name: *const c_char,
-        str_: *mut *const c_char,
-    ) -> bool;
 
     // ── callback/proc.h ────────────────────────────────────────────────
     pub fn proc_handler_add(

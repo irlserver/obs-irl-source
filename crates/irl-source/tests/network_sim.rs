@@ -16,7 +16,7 @@
 //! which is enough to pin the queue bounds, the decode lead and the
 //! independence of video output from the receiver thread.
 
-#![allow(dead_code)]
+#![expect(dead_code, clippy::expect_used, reason = "integration test harness")]
 
 mod common;
 
@@ -28,7 +28,7 @@ use obs_irl_source::audio::AudioPump;
 use obs_irl_source::audio::hold;
 use obs_irl_source::config::Config;
 use obs_irl_source::receiver::ReceiverFlags;
-use obs_irl_source::receiver::audio_in::AudioIntake;
+use obs_irl_source::receiver::audio_in::{AudioFrameMeta, AudioIntake};
 use obs_irl_source::shared::Shared;
 
 use common::{CHUNK_FRAMES, CHUNK_NS, RATE, Recorder};
@@ -104,10 +104,7 @@ impl Sim {
                 .with_us_clock(Box::new(move || us.load(Relaxed) / 1000))
         };
 
-        let flags = ReceiverFlags {
-            has_audio_stream: true,
-            ..Default::default()
-        };
+        let flags = ReceiverFlags::default();
 
         // What the decode path does when the audio decoder opens; without it
         // the intake has no PTS-repair state and discards every frame.
@@ -209,8 +206,10 @@ impl Sim {
                     &self.shared,
                     &mut self.flags,
                     &frame,
-                    ffmpeg::NS_TIME_BASE,
-                    now,
+                    AudioFrameMeta {
+                        tb: ffmpeg::NS_TIME_BASE,
+                        received_ns: now,
+                    },
                 );
                 self.delivered.push(pts);
                 if let Some(skew) = self.video_skew_ns {
@@ -547,7 +546,7 @@ fn video_keeps_flowing_while_the_receiver_is_blocked() {
     for i in 0..30 {
         common::push_packet(&sim.shared, i * 33_333_333, 4096);
     }
-    assert_eq!(sim.shared.video.len(), 30);
+    assert_eq!(sim.shared.video.stats().packets, 30);
 
     // The link drops: nothing is ingested and the receiver never runs again.
     sim.run(3.0, Link::Down);
@@ -555,12 +554,12 @@ fn video_keeps_flowing_while_the_receiver_is_blocked() {
     // The video thread is a separate thread with its own queue, so the packets
     // are still there to be decoded — the receiver being blocked has not
     // discarded or stalled them.
+    let vq = sim.shared.video.stats();
     assert_eq!(
-        sim.shared.video.len(),
-        30,
+        vq.packets, 30,
         "queued video was lost while the receiver was blocked"
     );
-    assert!(sim.shared.video.span_ns() > 900_000_000);
+    assert!(vq.span_ns > 900_000_000);
 }
 
 /// Decoded-frame memory is bounded by the decode lead, not by Target Buffer.
@@ -576,13 +575,14 @@ fn decoded_memory_does_not_grow_with_the_target() {
     }
 
     // Compressed, that is single-digit megabytes. Decoded it would be ~1.5GB.
-    let queued = deep.shared.video.bytes();
+    let vq = deep.shared.video.stats();
+    let queued = vq.bytes;
     assert!(
         queued < 16 * 1024 * 1024,
         "{queued} bytes of packets for 8s of video"
     );
     assert!(
-        deep.shared.video.span_ns() > 7_000_000_000,
+        vq.span_ns > 7_000_000_000,
         "the queue is not holding the configured latency"
     );
     assert_eq!(

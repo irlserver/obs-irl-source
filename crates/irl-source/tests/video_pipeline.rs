@@ -9,7 +9,12 @@
 //! The plugin's modules are public (`pub mod shared/receiver/video`), so the
 //! test drives the real types rather than a re-compilation.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    clippy::expect_used,
+    clippy::cognitive_complexity,
+    reason = "integration test harness"
+)]
 
 mod common;
 
@@ -367,7 +372,7 @@ fn the_keyframe_gate_drops_until_the_first_key_frame() {
 
     assert!(shared.video_flags.first_keyframe.load(Relaxed));
     assert_eq!(shared.conn.total_video_frames.load(Relaxed), 1);
-    assert_eq!((state.last_width, state.last_height), (64, 32));
+    assert_eq!(state.last_dims(), Some((64, 32)));
     assert_eq!(paced.pts(), 100_000_000, "PTS rescaled to nanoseconds");
     // The paced frame holds its own reference; the decoder's is untouched.
     assert_eq!(frame.pts(), 9_000);
@@ -386,10 +391,11 @@ fn the_packet_queue_is_bounded_by_duration_and_bytes() {
     for i in 0..40 {
         common::push_packet(&shared, ms(i * 500), 1024);
     }
+    let span = shared.video.stats().span_ns;
     assert!(
-        shared.video.span_ns() <= ms(irl_core::consts::VIDEO_PACKET_QUEUE_MAX_MS),
+        span <= ms(irl_core::consts::VIDEO_PACKET_QUEUE_MAX_MS),
         "span {}ms over the ceiling",
-        shared.video.span_ns() / 1_000_000
+        span / 1_000_000
     );
     assert!(shared.lifetime.video_queue_drops.load(Relaxed) > 0);
 }
@@ -402,10 +408,10 @@ fn the_packet_queue_is_bounded_by_bytes_whatever_the_timestamps_say() {
     for _ in 0..40 {
         common::push_packet(&big, 0, 4 * 1024 * 1024);
     }
+    let bytes = big.video.stats().bytes;
     assert!(
-        big.video.bytes() <= irl_core::consts::VIDEO_PACKET_QUEUE_MAX_BYTES,
-        "{} bytes queued",
-        big.video.bytes()
+        bytes <= irl_core::consts::VIDEO_PACKET_QUEUE_MAX_BYTES,
+        "{bytes} bytes queued"
     );
 }
 
@@ -415,13 +421,13 @@ fn the_packet_queue_is_bounded_by_bytes_whatever_the_timestamps_say() {
 fn the_channel_delivers_packets_after_the_decoder_that_owns_them() {
     let shared = shared();
     common::push_packet(&shared, 0, 1);
-    assert_eq!(shared.video.len(), 1);
+    assert_eq!(shared.video.stats().packets, 1);
 
     assert!(matches!(
         shared.video.pop(),
         Some(shared::VideoMsg::Packet(_))
     ));
-    assert_eq!(shared.video.len(), 0);
+    assert_eq!(shared.video.stats().packets, 0);
     assert!(shared.video.pop().is_none());
 }
 
@@ -442,7 +448,7 @@ fn hevc_frames_from_a_missing_reference_are_held_back() {
         "the damaged frame is not paced"
     );
     assert_eq!(shared.conn.video_corrupt_held.load(Relaxed), 1);
-    assert!(state.hold_logged);
+    assert!(state.is_hevc_held());
 
     // H.264 damage passes through instead, to preserve cadence.
     let mut damaged = video_frame(6_000, false);
@@ -470,7 +476,7 @@ fn a_resolution_change_re_anchors_the_video_clock() {
         !shared.conn.video_ts_init.load(Relaxed),
         "the fallback clock re-anchors on a resolution change"
     );
-    assert_eq!((state.last_width, state.last_height), (128, 64));
+    assert_eq!(state.last_dims(), Some((128, 64)));
     assert_eq!(shared.conn.last_video_width.load(Relaxed), 128);
 }
 
@@ -568,11 +574,14 @@ fn a_full_pacing_queue_does_not_keep_the_video_thread_awake() {
 fn a_decoder_handover_is_taken_even_with_no_pacing_room() {
     let shared = shared();
     common::push_packet(&shared, 0, 1);
-    assert!(!shared.video.next_is_decoder(), "a packet is at the front");
+    assert!(
+        shared.video.pop_for_decode(false).is_none(),
+        "a packet is at the front"
+    );
 
     shared.video.end_connection(CLEAR);
     common::push_packet(&shared, 0, 1);
-    assert!(!shared.video.next_is_decoder());
+    assert!(shared.video.pop_for_decode(false).is_none());
 }
 
 #[test]
@@ -601,7 +610,6 @@ fn a_queued_frame_is_transferred_paced_and_emitted() {
     );
     assert_eq!(shared.lifetime.pacing_peak.load(Relaxed), 1);
     assert_eq!(shared.lifetime.pacing_now.load(Relaxed), 0);
-    assert_eq!(thread.pacing().overflows(), 0);
 }
 
 #[test]
@@ -656,7 +664,7 @@ fn a_clear_request_drops_the_queue_and_blanks_the_source() {
         "the clear cycle goes round again immediately"
     );
     assert_eq!(thread.pacing().len(), 0, "paced frames go with the clear");
-    assert_eq!(shared.video.len(), 0);
+    assert_eq!(shared.video.stats().packets, 0);
     assert_eq!(
         recorder.emitted().len(),
         1,

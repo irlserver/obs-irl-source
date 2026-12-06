@@ -66,17 +66,14 @@ fn a_stopped_run_aborts_the_open() {
 /// it.
 #[test]
 fn the_probe_budget_follows_the_fast_probe_flag() {
-    let fast = irl_core::url_opts::demuxer_options("srt://127.0.0.1:9000", None, true);
-    let full = irl_core::url_opts::demuxer_options("srt://127.0.0.1:9000", None, false);
+    let fast = irl_core::url::demuxer_options("srt://127.0.0.1:9000", None, true);
+    let full = irl_core::url::demuxer_options("srt://127.0.0.1:9000", None, false);
 
-    let probesize = |opts: &[(
-        std::borrow::Cow<'static, str>,
-        std::borrow::Cow<'static, str>,
-    )]| {
+    let probesize = |opts: &[(String, String)]| {
         opts.iter()
             .rev()
             .find(|(key, _)| key == "probesize")
-            .map(|(_, value)| value.to_string())
+            .map(|(_, value)| value.clone())
             .expect("probesize is always set")
     };
 

@@ -1,25 +1,8 @@
-//! Audio output.
+//! Audio output (`obs_source_audio`).
 
 use core::marker::PhantomData;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioFormat {
-    Float,
-}
-
-impl AudioFormat {
-    fn to_sys(self) -> obs_sys::audio_format {
-        match self {
-            // Interleaved 32-bit float: the only format the plugin submits,
-            // because swresample always converts to it first.
-            Self::Float => obs_sys::audio_format::AUDIO_FORMAT_FLOAT,
-        }
-    }
-}
-
-/// `enum speaker_layout`. [`SpeakerLayout::from_channels`] maps a channel
-/// count to the layout with the same value for the counts libobs defines
-/// (1, 2, 3, 4, 5, 6, 8) and yields `Unknown` otherwise.
+/// `enum speaker_layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeakerLayout {
     Unknown,
@@ -46,7 +29,6 @@ impl SpeakerLayout {
         }
     }
 
-    #[must_use]
     pub fn to_sys(self) -> obs_sys::speaker_layout {
         use obs_sys::speaker_layout as S;
         match self {
@@ -62,36 +44,29 @@ impl SpeakerLayout {
     }
 }
 
-/// An `obs_source_audio` borrowing one interleaved buffer.
+/// An `obs_source_audio` borrowing interleaved 32-bit float PCM.
 pub struct AudioFrame<'a> {
     inner: obs_sys::obs_source_audio,
-    _data: PhantomData<&'a [u8]>,
+    _data: PhantomData<&'a [f32]>,
 }
 
 impl<'a> AudioFrame<'a> {
-    /// Interleaved samples in `data` (`frames * channels * sample_size` bytes).
-    #[must_use]
-    pub fn interleaved(
-        data: &'a [u8],
+    /// Interleaved `f32` samples in `data` (`frames * channels` samples).
+    pub fn interleaved_f32(
+        data: &'a [f32],
         frames: u32,
         speakers: SpeakerLayout,
         samples_per_sec: u32,
-        format: AudioFormat,
         timestamp_ns: u64,
     ) -> Self {
-        // Interleaved formats put everything in plane 0; the rest stay NULL,
-        // which is what libobs expects (it reads one plane for a packed
-        // format). `'a` keeps the buffer alive until obs_source_output_audio,
-        // which is where libobs copies.
         let mut planes = [core::ptr::null(); obs_sys::MAX_AV_PLANES];
-        planes[0] = data.as_ptr();
-
+        planes[0] = data.as_ptr().cast::<u8>();
         Self {
             inner: obs_sys::obs_source_audio {
                 data: planes,
                 frames,
                 speakers: speakers.to_sys(),
-                format: format.to_sys(),
+                format: obs_sys::audio_format::AUDIO_FORMAT_FLOAT,
                 samples_per_sec,
                 timestamp: timestamp_ns,
             },

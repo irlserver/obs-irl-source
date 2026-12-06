@@ -1,21 +1,20 @@
-//! Settings loading, restart diffing and hot apply.
+//! Settings loading, restart diffing, and hot apply.
 
 use std::ffi::{CStr, CString};
 use std::sync::atomic::Ordering::Relaxed;
 
-use irl_core::{HwDecode, Watermarks, consts};
+use irl_core::{HwDecode, HwDecodeParse, Watermarks, consts};
 use obs::Data;
 
-use crate::shared::{AudioState, HotValues, Shared, StreamConfig};
+use crate::shared::{
+    AdaptiveSpeed, AudioState, BufferTarget, DisconnectAction, HotValues, KeyframeGate, Shared,
+    StreamConfig,
+};
 
-/// NVDEC is only offered (and only compiled into the bundled FFmpeg) on
-/// Windows and Linux. A scene collection saved there can still carry the
-/// value to a Mac; `HwDecode::from_i64` degrades it to Auto rather than
-/// forcing a CUDA device that cannot exist, which would leave the source
-/// videoless.
+/// NVDEC is offered and compiled in on Windows and Linux only.
 pub const NVDEC_AVAILABLE: bool = cfg!(any(windows, target_os = "linux"));
 
-/// The authoritative configuration held by the OBS thread.
+/// Authoritative configuration held by the OBS thread.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub stream: StreamConfig,
@@ -24,25 +23,24 @@ pub struct Config {
 }
 
 impl Config {
+    #[must_use]
     pub fn load(settings: &Data<'_>) -> Self {
-        // `Data::get_str` already returns `None` for an empty string. An
-        // interior NUL cannot survive `obs_data_get_string`, but a lossy
-        // conversion is still cheaper than a panic path: an unusable URL
-        // becomes "no URL".
         let url = settings
             .get_str(c"url")
             .and_then(|s| CString::new(s).ok())
             .unwrap_or_default();
 
-        let hw_raw = settings.get_i64(c"hw_decode");
-        let (hw_decode, degraded) = HwDecode::from_i64(hw_raw, NVDEC_AVAILABLE);
-        if degraded {
-            if hw_raw == HwDecode::Nvdec.as_i64() {
+        let hw_decode = match HwDecode::from_i64(settings.get_i64(c"hw_decode"), NVDEC_AVAILABLE) {
+            HwDecodeParse::Exact(mode) => mode,
+            HwDecodeParse::NvdecUnavailable => {
                 irl_warn!("NVDEC is not available on this platform; using Auto");
-            } else {
-                irl_warn!("Unknown hardware decode mode {hw_raw}; using Auto");
+                HwDecode::Auto
             }
-        }
+            HwDecodeParse::Unknown(raw) => {
+                irl_warn!("Unknown hardware decode mode {raw}; using Auto");
+                HwDecode::Auto
+            }
+        };
 
         Self {
             stream: StreamConfig {
@@ -53,32 +51,25 @@ impl Config {
             },
             hot: HotValues {
                 reconnect_delay_s: settings.get_i64(c"reconnect_delay") as i32,
-                adaptive_speed: settings.get_bool(c"adaptive_speed"),
-                // The slider bounds this, but a scene collection can carry
-                // anything, including a value saved by a build with different
-                // bounds.
+                adaptive_speed: AdaptiveSpeed::from(settings.get_bool(c"adaptive_speed")),
                 catchup_percent: (settings.get_i64(c"catchup_percent") as i32)
                     .clamp(consts::CATCHUP_PERCENT_MIN, consts::CATCHUP_PERCENT_MAX),
-                wait_for_keyframe: settings.get_bool(c"wait_for_keyframe"),
-                clear_on_disconnect: settings.get_bool(c"clear_on_disconnect"),
-                // A non-positive target falls back to the default.
+                wait_for_keyframe: KeyframeGate::from(settings.get_bool(c"wait_for_keyframe")),
+                clear_on_disconnect: DisconnectAction::from(
+                    settings.get_bool(c"clear_on_disconnect"),
+                ),
                 watermarks: Watermarks::derive(settings.get_i64(c"buffer_target_ms") as i32),
             },
             close_when_inactive: settings.get_bool(c"close_when_inactive"),
         }
     }
 
-    /// The configured URL, or `None` when the source has none yet.
+    #[must_use]
     pub fn url(&self) -> Option<&CStr> {
         (!self.stream.url.is_empty()).then_some(self.stream.url.as_c_str())
     }
 
-    /// Which settings force a reconnect. `url` and `ffmpeg_options` are
-    /// consumed by `avformat_open_input`, `hw_decode` picks the decoder at
-    /// open, and `low_latency_audio` latches priming/pump semantics across
-    /// all three threads. Everything else is re-read live every cycle, so it
-    /// can be swapped in place: a restart costs an SRT handshake and wipes
-    /// every per-connection stat counter.
+    #[must_use]
     pub fn requires_restart(&self, other: &Self) -> bool {
         self.stream.url != other.stream.url
             || self.stream.ffmpeg_options != other.stream.ffmpeg_options
@@ -86,78 +77,42 @@ impl Config {
             || self.stream.low_latency_audio != other.stream.low_latency_audio
     }
 
-    /// Swap the live settings into a running receiver.
-    ///
-    /// Lock order is the documented one: `audio_state`, then the jitter
-    /// buffer, then the watermark mutex. Nothing below takes any of them.
-    ///
-    /// The published target is Target Buffer plus the connection's audio hold
-    /// (`audio::hold`), so a new Target Buffer is composed with the hold in
-    /// force before it is compared and published. On failure the old target
-    /// stays in force, including in the caller's copy of the config, which is
-    /// why the effective Target Buffer watermarks are returned.
+    /// Swap live settings into a running receiver in lock order
+    /// (`audio_state` → `audio_buf` → `hot.target`).
     pub fn apply_hot(&self, shared: &Shared) -> Watermarks {
         let mut state = shared.audio_state();
-
+        let user_next = self.hot.watermarks;
         let folded_ms = if shared.cfg.low_latency_audio {
             0
         } else {
             state.hold_ms
         };
-        let current = shared.hot.watermarks();
-        let user_current = Watermarks::derive(current.target_ms - folded_ms);
-        let user_next = self.hot.watermarks;
-        let mut effective = user_current;
-
-        if user_current.target_ms != user_next.target_ms {
-            let next = Watermarks::derive(user_next.target_ms + folded_ms);
-            if publish_watermarks(shared, &state, next) {
-                effective = user_next;
-                // `derive` clamps to BUFFER_TARGET_MAX_MS, which a deeper
-                // Target Buffer can leave less room under for the hold.
-                let hold_ms = next.target_ms - user_next.target_ms;
-                if hold_ms < folded_ms {
-                    state.hold_ms = hold_ms;
-                    shared.conn.audio_hold_ms.store(hold_ms, Relaxed);
-                }
-            } else {
-                irl_warn!(
-                    "Could not resize jitter buffer to {}ms; keeping {}ms",
-                    next.target_ms,
-                    current.target_ms
-                );
+        if shared.hot.user_target_ms() != user_next.target_ms {
+            let effective = Watermarks::derive(user_next.target_ms + folded_ms);
+            publish_watermarks(shared, &state, user_next.target_ms, effective);
+            let hold_ms = effective.target_ms - user_next.target_ms;
+            if hold_ms < folded_ms {
+                state.hold_ms = hold_ms;
+                shared.conn.audio_hold_ms.store(hold_ms, Relaxed);
             }
         }
         drop(state);
 
         shared.hot.store(&self.hot);
-
-        effective
+        user_next
     }
 }
 
-/// Grow the ring to `next` and publish it, in the documented lock order: the
-/// caller holds `audio_state` (the unused reference is the proof), this takes
-/// the jitter buffer and then the watermark mutex.
-///
-/// The ring grows before the new watermarks are published, and they are
-/// published only if that succeeded: the receiver's backpressure ceiling is
-/// 3x `max_ms` and must never exceed ring capacity, or a burst between fill
-/// checks would push writes past the end and drop audio. Returns whether the
-/// watermarks are now in force.
+/// Resize the jitter buffer and publish `(user_ms, effective)` in lock order
+/// (`audio_state` held by caller → `audio_buf` → `hot.target`).
 pub(crate) fn publish_watermarks(
     shared: &Shared,
     _audio_state: &AudioState,
-    next: Watermarks,
-) -> bool {
-    let resized = match shared.audio_buf().as_mut() {
-        Some(buf) => buf.resize(next.target_ms, next.min_ms, next.max_ms),
-        // No audio frame has configured the ring yet; the first one sizes it
-        // from the watermarks published below.
-        None => true,
-    };
-    if resized {
-        *shared.hot.watermarks.lock() = next;
+    user_ms: i32,
+    effective: Watermarks,
+) {
+    if let Some(buf) = shared.audio_buf().as_mut() {
+        buf.resize(effective.target_ms, effective.max_ms);
     }
-    resized
+    *shared.hot.target.lock() = BufferTarget { user_ms, effective };
 }

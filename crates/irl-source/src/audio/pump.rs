@@ -1,71 +1,62 @@
-//! The audio pump: drains the jitter buffer into OBS.
-//!
-//! Design contract with libobs (verified against `obs-source.c` /
-//! `obs-audio.c`):
-//!
-//!   1. OBS timestamps must be contiguous: `ts[n+1] = ts[n] + frames/rate`.
-//!      Deviations under 70 ms are smoothed; 70 ms..2 s gaps are zero-filled
-//!      by OBS (audible); >2 s flushes all queued audio. The timestamps here
-//!      therefore come from a pure sample counter anchored once at prime time,
-//!      and the clock never jumps outside declared restarts.
-//!   2. `samples_per_sec` must be constant: any change makes OBS
-//!      destroy/recreate its per-source resampler with no crossfade (a click
-//!      per change). Playback speed is instead applied here with a persistent
-//!      swresample compensation.
-//!   3. The OBS mixer consumes 21.3 ms ticks against wall clock; a source
-//!      whose queued audio runs dry gets a tick of silence plus a time-shifted
-//!      splice (crackle), and a source that falls behind the mix window makes
-//!      OBS permanently add global audio buffering. So after priming the pump
-//!      always emits — real audio or shaped concealment silence — and keeps a
-//!      fixed lead ahead of wall clock.
-//!
-//! Buffer regulation is done by playback speed only, never by audible trims.
-//! Backlog is trimmed only before playback primes; after that, content is
-//! preserved: the read loop applies transport backpressure above a fill
-//! ceiling and playback bleeds the excess at up to the configured Catch-Up
-//! Speed. Low-latency mode is the exception: its speed only follows the
-//! sender's clock, and a backlog above its cap is cut, faded both sides.
+//! Audio pump: drains the `f32` jitter buffer into OBS with contiguous
+//! timestamps, fixed sample rate, and internal swresample speed control.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use ffmpeg::Resampler;
-use irl_core::{SpeedCarry, SpeedController, SpeedInputs, consts, dsp, timing};
+use ffmpeg::SpeedResampler;
+use irl_core::{
+    AudioFormat, BufferState, DrainSample, SpeedCarry, SpeedController, SpeedInputs, SpeedMode,
+    consts, dsp, timing,
+};
 
 use crate::audio::AudioSink;
-use crate::shared::{AudioState, Shared};
+use crate::shared::{AudioFade, AudioState, Shared};
 
-/// Audio-thread-owned state: the speed resampler, scratch buffers and the
-/// speed controller.
+/// Audio-thread-owned state: speed resampler, `f32` scratch buffers, and PI controller.
 pub struct AudioPump {
     shared: Arc<Shared>,
     sink: Box<dyn AudioSink>,
-    speed_swr: Option<Resampler>,
-    speed_scratch: Vec<u8>,
-    pump_scratch: Vec<u8>,
+    speed_swr: Option<SpeedResampler>,
+    speed_scratch: Vec<f32>,
+    pump_scratch: Vec<f32>,
     speed: SpeedController,
-    /// Byte ⇄ float view for the rare in-place edits.
-    float: dsp::FloatEdit,
-    /// The OBS clock. Injectable so tests can drive the output clock without
-    /// a running libobs; production always reads `os_gettime_ns`.
     now_ns: Box<dyn Fn() -> u64 + Send>,
-    /// The FFmpeg-domain clock (`av_gettime`), which times the speed trim's
-    /// integration and the underrun recovery hold. Injectable alongside
-    /// [`Self::now_ns`]: a test that steps the OBS clock while this one runs at
-    /// wall speed makes the trim integrate far too slowly to close its loop.
     now_us: Box<dyn Fn() -> u64 + Send>,
-    /// How long the audio thread may sleep before this pump next has work.
-    /// See [`Self::idle_sleep_ms`].
     idle_sleep_ms: u32,
 }
 
+/// Geometry derived once per pump cycle.
+#[derive(Clone, Copy)]
+struct CycleCtx {
+    fmt: AudioFormat,
+    buf_target_ms: i32,
+    base_samples: i32,
+    chunk_ns: u64,
+    lead_ns: u64,
+    low_latency: bool,
+    ll_target_ms: i32,
+    now_ns: u64,
+}
+
+struct BufferSnapshot {
+    fmt: AudioFormat,
+    target_ms: i32,
+    peek: Option<BufferState>,
+}
+
 impl AudioPump {
-    /// Production pump emitting to the source.
+    #[must_use]
     pub fn new(shared: Arc<Shared>) -> Self {
-        Self::with_sink(shared.clone(), Box::new(shared.source))
+        let sink = Box::new(shared.source);
+        Self::with_sink(shared, sink)
     }
 
-    /// Pump with an explicit sink (tests).
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    #[must_use]
     pub fn with_sink(shared: Arc<Shared>, sink: Box<dyn AudioSink>) -> Self {
         Self {
             shared,
@@ -74,51 +65,33 @@ impl AudioPump {
             speed_scratch: Vec::new(),
             pump_scratch: Vec::new(),
             speed: SpeedController::new(),
-            float: dsp::FloatEdit::default(),
             now_ns: Box::new(obs::time::gettime_ns),
             now_us: Box::new(|| ffmpeg::gettime_us() as u64),
             idle_sleep_ms: consts::AUDIO_PUMP_SLEEP_MS,
         }
     }
 
-    /// Replace the OBS clock source (tests only: `os_gettime_ns` is libobs's
-    /// monotonic clock and cannot be stepped from here).
     #[must_use]
     pub fn with_clock(mut self, now_ns: Box<dyn Fn() -> u64 + Send>) -> Self {
         self.now_ns = now_ns;
         self
     }
 
-    /// Replace the FFmpeg-domain clock (tests only). Step it together with
-    /// [`Self::with_clock`].
     #[must_use]
     pub fn with_us_clock(mut self, now_us: Box<dyn Fn() -> u64 + Send>) -> Self {
         self.now_us = now_us;
         self
     }
 
-    /// How long the caller may sleep after a `pump_once` that emitted nothing.
-    ///
-    /// Once primed the output clock says exactly when the next chunk is due, so
-    /// the thread can sleep to that deadline instead of polling. When the pump
-    /// is waiting on data rather than on the clock there is no deadline to
-    /// compute, and this stays at [`consts::AUDIO_PUMP_SLEEP_MS`], since the
-    /// wake condition is a write from another thread.
+    #[must_use]
     pub fn idle_sleep_ms(&self) -> u32 {
         self.idle_sleep_ms
     }
 
-    /// One pump iteration. Takes `audio_state` exactly once for the whole
-    /// call; returns whether audio (or concealment) was emitted.
+    /// One pump iteration under `audio_state`. Returns whether audio/concealment was emitted.
     pub fn pump_once(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
-        // The whole call runs under the audio state lock. Nothing below may
-        // take it again: the mutex is not recursive. Buffer-mutex calls nest
-        // underneath it, which is the documented order (audio state lock, then
-        // buffer).
         let mut state = shared.audio_state();
-        // Re-check under the same lock as the disconnect fade. The receiver
-        // can pause playback while a pump burst is already in progress.
         if shared.flags.reconnecting.load(Relaxed) {
             return false;
         }
@@ -126,513 +99,433 @@ impl AudioPump {
     }
 
     fn pump_locked(&mut self, shared: &Shared, state: &mut AudioState) -> bool {
-        // Every path but the "already queued far enough ahead" one below is
-        // waiting on a write from another thread, which no deadline here can
-        // predict; those keep the fixed poll interval.
         self.idle_sleep_ms = consts::AUDIO_PUMP_SLEEP_MS;
-        let low_latency = shared.cfg.low_latency_audio;
-
-        let Some(fmt) = BufferFormat::of(shared) else {
+        let Some(BufferSnapshot {
+            fmt,
+            target_ms: buf_target_ms,
+            peek,
+        }) = snapshot_buffer(shared)
+        else {
             return false;
         };
-        if fmt.rate <= 0 || fmt.channels <= 0 || fmt.bytes_per_sample <= 0 {
-            return false;
-        }
-        let mut base_samples = state.decoded_frame_samples;
-        if base_samples <= 0 {
-            base_samples = consts::AUDIO_DEFAULT_FRAME_SAMPLES;
-        }
 
-        let chunk_ns = timing::frames_to_ns(base_samples as u64, fmt.rate as u32);
-        let lead_ns = timing::output_lead_ns(base_samples, fmt.rate, low_latency);
-        // Low-latency mode has no Target Buffer: it primes on, and the speed
-        // trim holds, its cushion plus the hold. Elsewhere the hold is folded
-        // into the published watermarks already.
-        let low_latency_target_ms =
-            timing::low_latency_cushion_ms(base_samples, fmt.rate) + state.hold_ms;
-        let now = (self.now_ns)();
+        let rate = fmt.rate();
+        let base_samples = if state.decoded_frame_samples > 0 {
+            state.decoded_frame_samples
+        } else {
+            consts::AUDIO_DEFAULT_FRAME_SAMPLES
+        };
+        let low_latency = shared.cfg.low_latency_audio;
+        let ctx = CycleCtx {
+            fmt,
+            buf_target_ms,
+            base_samples,
+            chunk_ns: timing::frames_to_ns(base_samples as u64, rate),
+            lead_ns: timing::output_lead_ns(base_samples, rate, low_latency),
+            low_latency,
+            ll_target_ms: timing::low_latency_cushion_ms(base_samples, rate) + state.hold_ms,
+            now_ns: (self.now_ns)(),
+        };
 
-        if !state.clock.is_primed() {
-            // The speed is only computed after priming, so the controller
-            // re-arms from 1.0 for as long as playback is unprimed, which is
-            // the window every connection prep and runtime reset opens.
-            self.speed.reset();
-            shared.conn.set_current_speed(1.0);
-        }
-
-        // Read before the primed block, which needs to know whether the input
-        // is empty to tell a stalled output thread from a merely quiet source.
-        // The hidden trim underneath only acts before priming, so running it
-        // earlier in the cycle changes nothing about when it fires.
-        let peek = shared.audio_buf().as_ref().and_then(|b| b.peek_state());
-        let has_audio = peek.is_some();
         let mut fill_ms = peek.map_or(0, |s| s.fill_ms);
-        // Only read before the low-latency trim below, which is the one path
-        // that can move the fill between here and the read.
-        let buffered_frames = peek.map_or(0, |s| s.fill_frames);
-        let chunk_count = peek.map_or(0, |s| s.chunk_count);
-        // The receiver thread reads this for the stats line; the audio state
-        // lock is held for the whole pump, so the publish is covered.
         shared
             .lifetime
             .audio_fill_peak_ms
             .fetch_max(fill_ms, Relaxed);
 
-        if has_audio
-            && maybe_trim_hidden_backlog(
-                shared,
-                state,
-                fill_ms,
-                chunk_count,
-                low_latency,
-                chunk_ns,
-                lead_ns,
-            )
+        if !state.clock.is_primed() {
+            self.speed.reset();
+            shared.conn.set_current_speed(1.0);
+        }
+        if let Some(s) = peek
+            && maybe_trim_hidden_backlog(shared, state, s, ctx)
         {
             return true;
         }
+        if !self.check_clock_and_prime(shared, state, peek, ctx) {
+            return false;
+        }
+        let Some(peek) = peek else {
+            return self.handle_empty_buffer(shared, state, ctx);
+        };
 
-        if state.clock.is_primed() {
-            // The first offset after priming is what the stats line's
-            // `av_drift` is measured from.
+        fill_ms = apply_low_latency_cut(shared, state, fill_ms, ctx);
+        self.emit_real_audio(shared, state, (fill_ms, peek.fill_frames), ctx)
+    }
+
+    /// Check lead / stall if primed, else attempt to prime. Returns `true` to proceed with emit.
+    fn check_clock_and_prime(
+        &mut self,
+        shared: &Shared,
+        state: &mut AudioState,
+        peek: Option<BufferState>,
+        ctx: CycleCtx,
+    ) -> bool {
+        if let Some(next_ts) = state.clock.next_ts(ctx.fmt.rate()) {
             state.mapping.take_baseline(state.hold_ms);
-
-            let next_ts = state.clock.next_ts(fmt.rate as u32);
-
-            // Enough queued ahead of wall clock — nothing to do until the
-            // lead runs down, and the output clock says exactly when that is.
-            if next_ts >= now + lead_ns {
-                let until_ns = next_ts - (now + lead_ns);
+            if next_ts >= ctx.now_ns + ctx.lead_ns {
+                let until_ns = next_ts - (ctx.now_ns + ctx.lead_ns);
                 self.idle_sleep_ms = (until_ns / 1_000_000).clamp(
-                    consts::AUDIO_PUMP_SLEEP_MS as u64,
-                    consts::AUDIO_PUMP_MAX_SLEEP_MS as u64,
+                    u64::from(consts::AUDIO_PUMP_SLEEP_MS),
+                    u64::from(consts::AUDIO_PUMP_MAX_SLEEP_MS),
                 ) as u32;
                 return false;
             }
-
-            // Output clock fell far behind wall clock: the audio thread was
-            // stalled. Restart the clock line once, declared and counted,
-            // instead of letting OBS add permanent audio buffering for a late
-            // source.
-            if now > next_ts && now - next_ts > consts::AUDIO_OUT_MAX_LAG_MS as u64 * 1_000_000 {
-                // An empty low-latency input is a quiet source, not a stalled
-                // thread: that mode emits no concealment, so nothing there can
-                // advance the sample counter. Stand the clock down instead.
-                if low_latency && !has_audio {
-                    suspend_low_latency_clock(shared, state, now - next_ts, (self.now_us)());
+            let max_lag_ns = consts::AUDIO_OUT_MAX_LAG_MS as u64 * 1_000_000;
+            if ctx.now_ns.saturating_sub(next_ts) > max_lag_ns {
+                if ctx.low_latency && peek.is_none() {
+                    suspend_low_latency_clock(shared, state, ctx.now_ns - next_ts, (self.now_us)());
                     return false;
                 }
                 shared.conn.audio_output_restarts.fetch_add(1, Relaxed);
                 irl_warn!(
                     "Audio output stalled {}ms; restarting output clock",
-                    (now - next_ts) / 1_000_000
+                    (ctx.now_ns - next_ts) / 1_000_000
                 );
-                state.clock.restart(now + chunk_ns);
-                state.conceal_fade_pending = true;
+                state.clock.restart(ctx.now_ns + ctx.chunk_ns);
+                set_short_fade_in(state);
             }
+            return true;
         }
 
-        if !state.clock.is_primed() {
-            let prime_ms = if low_latency {
-                low_latency_target_ms
-            } else {
-                timing::prime_threshold_ms(fmt.target_ms, lead_ns)
-            };
-            if !has_audio || fill_ms < prime_ms {
-                return false;
-            }
-            // Enough audio, but video that trails its audio needs the hold
-            // in force before the clock anchors, and the first skew reading
-            // is what says how much.
-            if super::hold::prime_may_wait(shared, state, now) {
-                return false;
-            }
-
-            state.clock.restart(now + chunk_ns);
-            // Reads and writes are both whole decoded chunks, so the residual
-            // can only ever be a multiple of one: a 120ms target is not a
-            // level the buffer can hold, and the loop straddles it at 106 or
-            // 128ms. One differently-sized read moves that grid onto the
-            // target, permanently, and priming is the moment to spend it —
-            // nothing has been emitted yet, so there is no cadence to disturb.
-            state.align_read_pending = true;
-            irl_info!(
-                "Audio output primed (fill={}ms lead={}ms rate={})",
-                fill_ms,
-                lead_ns / 1_000_000,
-                fmt.rate
-            );
-        }
-
-        if !has_audio {
-            // Low-latency mode emits no concealment and resumes where the
-            // clock line left off (the stall restart above covers long
-            // droughts).
-            if low_latency {
-                return false;
-            }
-
-            let now_us = (self.now_us)();
-            if !super::audio_recovery_active(state, now_us) {
-                irl_info!("Audio underrun: concealing with silence");
-            }
-            shared.conn.audio_underruns.fetch_add(1, Relaxed);
-            super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
-            state.conceal_fade_pending = true;
-            return self.emit_concealment_silence(shared, state, base_samples, &fmt);
-        }
-
-        // Low-latency mode's speed only follows the sender's clock, so a
-        // backlog (a stall's burst) is cut instead: latency wins over
-        // continuity here. The chunk before the cut fades out and the one
-        // after fades in, so the seam is a dip rather than a click. The cut
-        // keeps the target and one chunk, with the hold inside the target.
-        if state.low_latency_cut_pending {
-            state.low_latency_cut_pending = false;
-            let chunk_ms = (chunk_ns / 1_000_000) as i32;
-            let keep_ms = low_latency_target_ms + chunk_ms;
-            let (trimmed, post) = {
-                let mut guard = shared.audio_buf();
-                match guard.as_mut() {
-                    Some(buf) => buf.trim_to_keep_ms(keep_ms, 1),
-                    None => (0, None),
-                }
-            };
-            if trimmed > 0 {
-                shared
-                    .conn
-                    .audible_skipped_chunks
-                    .fetch_add(trimmed as u64, Relaxed);
-                let post_ms = post.map_or(0, |s| s.fill_ms);
-                irl_warn!(
-                    "Low-latency audio: skipped {}ms of backlog to keep latency down (fill {}ms, now {}ms)",
-                    fill_ms - post_ms,
-                    fill_ms,
-                    post_ms
-                );
-                fill_ms = post_ms;
-            }
-            state.conceal_fade_pending = true;
-        } else if low_latency && fill_ms > consts::AUDIO_LL_MAX_FILL_MS + state.hold_ms {
-            state.low_latency_cut_pending = true;
-        }
-
-        // Normally one decoded chunk; once, just after priming, whatever puts
-        // the target on the buffer's residual grid. Bounded to 1.5 chunks by
-        // `aligning_read_frames`, and priming guarantees at least target plus
-        // the output lead is queued, so the long case is always satisfiable.
-        let read_frames = if state.align_read_pending && !low_latency {
-            state.align_read_pending = false;
-            let target_frames = fmt.target_ms as i64 * fmt.rate as i64 / 1000;
-            let aligned =
-                timing::aligning_read_frames(buffered_frames, target_frames, base_samples);
-            if aligned != base_samples {
-                irl_debug!(
-                    "Aligning audio read to the target: {aligned} frames instead of {base_samples}"
-                );
-            }
-            aligned
+        let prime_ms = if ctx.low_latency {
+            ctx.ll_target_ms
         } else {
-            base_samples
+            timing::prime_threshold_ms(ctx.buf_target_ms, ctx.lead_ns)
         };
-
-        let frame_bytes = read_frames as usize * fmt.frame_size;
-        ensure_scratch(&mut self.pump_scratch, frame_bytes);
-
-        let (got, chunk_pts_ns) = {
-            let mut guard = shared.audio_buf();
-            match guard.as_mut() {
-                Some(buf) => buf.read_pts(&mut self.pump_scratch[..frame_bytes]),
-                None => (0, 0),
-            }
+        let Some(peek) = peek.filter(|s| s.fill_ms >= prime_ms) else {
+            return false;
         };
+        if super::hold::prime_may_wait(shared, state, ctx.now_ns) {
+            return false;
+        }
+        state.clock.restart(ctx.now_ns + ctx.chunk_ns);
+        state.align_read_pending = true;
+        irl_info!(
+            "Audio output primed (fill={}ms lead={}ms rate={})",
+            peek.fill_ms,
+            ctx.lead_ns / 1_000_000,
+            ctx.fmt.rate()
+        );
+        true
+    }
+
+    fn handle_empty_buffer(
+        &mut self,
+        shared: &Shared,
+        state: &mut AudioState,
+        ctx: CycleCtx,
+    ) -> bool {
+        if ctx.low_latency {
+            return false;
+        }
+        let now_us = (self.now_us)();
+        if !super::audio_recovery_active(state, now_us) {
+            irl_info!("Audio underrun: concealing with silence");
+        }
+        shared.conn.audio_underruns.fetch_add(1, Relaxed);
+        super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
+        set_short_fade_in(state);
+        self.emit_concealment_silence(shared, state, ctx)
+    }
+
+    fn emit_real_audio(
+        &mut self,
+        shared: &Shared,
+        state: &mut AudioState,
+        (fill_ms, buffered_frames): (i32, i64),
+        ctx: CycleCtx,
+    ) -> bool {
+        let channels = ctx.fmt.channels();
+        let rate = ctx.fmt.rate();
+        let read_frames = choose_read_frames(state, buffered_frames, ctx);
+        let read_samples = read_frames as usize * channels;
+        ensure_scratch(&mut self.pump_scratch, read_samples);
+
+        let (got, chunk_pts_ns) = shared.audio_buf().as_mut().map_or((0, 0), |buf| {
+            buf.read_pts(&mut self.pump_scratch[..read_samples])
+        });
         if got == 0 {
             return false;
         }
 
-        let in_frames = (got / (fmt.channels as usize * fmt.bytes_per_sample as usize)) as i32;
-        let stream_duration_ns = timing::frames_to_ns(in_frames as u64, fmt.rate as u32);
+        let in_frames = (got / channels) as i32;
+        let stream_duration_ns = timing::frames_to_ns(in_frames as u64, rate);
+        let speed = self.update_speed(shared, state, fill_ms, ctx);
 
-        let watermarks = if low_latency {
-            irl_core::Watermarks {
-                target_ms: low_latency_target_ms,
-                min_ms: 0,
-                max_ms: consts::AUDIO_LL_MAX_FILL_MS + state.hold_ms,
-            }
-        } else {
-            shared.hot.watermarks()
-        };
-        let adaptive = shared.hot.adaptive_speed.load(Relaxed);
-        // One reading of the catch-up ceiling and one of the clock for the
-        // whole cycle: the ramp, the anti-windup, the actuator clamp and the
-        // stuck-drain watch all have to agree on the same values, and the
-        // slider applies live.
-        let max_speed = shared.hot.max_speed();
-        let now_us = (self.now_us)();
-        let recovery_active = super::audio_recovery_active(state, now_us);
-        let speed = self.speed.update(
-            fill_ms,
-            &mut state.speed_trim,
-            SpeedInputs {
-                wm: watermarks,
-                adaptive,
-                low_latency,
-                max_speed,
-                now_us,
-                recovery_active,
-            },
-        );
-        shared.conn.set_current_speed(speed);
-
-        // Unwinnable-drain detection: once per emitted chunk, with the fill
-        // and speed that produced it.
-        if let Some(report) =
-            state
-                .drain
-                .observe(fill_ms, speed, watermarks.target_ms, max_speed, now_us)
-        {
-            irl_warn!(
-                "Audio buffer stuck at {}ms (target {}ms) with playback at +{:.0}% for {}s: \
-the sender is delivering faster than real time, so the buffer cannot drain and latency stays here. \
-Video stays in sync with it; check the sender's frame rate and clock",
-                report.fill_ms,
-                watermarks.target_ms,
-                (speed - 1.0) * 100.0,
-                report.stuck_s
-            );
-        }
-
-        let mut frames_out = in_frames as u32;
-        let mut use_speed_buf = false;
-        if adaptive {
-            let produced = Self::apply_output_speed(
+        let speed_frames = if shared.hot.adaptive_speed.load(Relaxed) {
+            apply_output_speed(
                 &mut self.speed_swr,
                 &mut self.speed_scratch,
                 &mut state.speed_carry,
                 &self.pump_scratch[..got],
-                in_frames,
-                fmt.rate,
-                fmt.channels,
-                speed,
-            );
-            if let Some(speed_frames) = produced {
-                frames_out = speed_frames as u32;
-                use_speed_buf = true;
-            }
-        }
-
-        if state.fade_in_pending {
-            state.fade_in_frames_remaining = fmt.rate * consts::FADE_DURATION_MS / 1000;
-            state.fade_in_pending = false;
-            state.conceal_fade_pending = false;
-        }
-
-        let emit_bytes = frames_out as usize * fmt.frame_size;
-        let channels = fmt.channels as usize;
-        {
-            let emit_buf: &mut [u8] = if use_speed_buf {
-                &mut self.speed_scratch[..emit_bytes]
-            } else {
-                &mut self.pump_scratch[..emit_bytes]
-            };
-            if state.low_latency_cut_pending {
-                self.float
-                    .edit(emit_buf, |pcm| dsp::apply_fade_out(pcm, channels, fmt.rate));
-            } else if state.fade_in_frames_remaining > 0 {
-                let total = fmt.rate * consts::FADE_DURATION_MS / 1000;
-                let mut remaining = state.fade_in_frames_remaining;
-                self.float.edit(emit_buf, |pcm| {
-                    remaining = dsp::apply_fade_in_ramp(pcm, channels, remaining, total);
-                });
-                state.fade_in_frames_remaining = remaining;
-            } else if state.conceal_fade_pending {
-                self.float
-                    .edit(emit_buf, |pcm| dsp::apply_fade_in(pcm, channels, fmt.rate));
-                state.conceal_fade_pending = false;
-            }
-        }
-
-        let timestamp = state.clock.claim(frames_out, fmt.rate as u32);
-        let emitted: &[u8] = if use_speed_buf {
-            &self.speed_scratch[..emit_bytes]
+                (in_frames, ctx.fmt, speed),
+            )
         } else {
-            &self.pump_scratch[..emit_bytes]
+            None
         };
-        self.sink.output_audio(&obs::AudioFrame::interleaved(
-            emitted,
+
+        let (frames_out, used_speed) = match speed_frames {
+            Some(n) => (n as u32, true),
+            None => (in_frames as u32, false),
+        };
+        let emit_samples = frames_out as usize * channels;
+        let emit_buf = if used_speed {
+            &mut self.speed_scratch[..emit_samples]
+        } else {
+            &mut self.pump_scratch[..emit_samples]
+        };
+
+        apply_fade(state, emit_buf, channels, rate);
+
+        let Some(timestamp) = state.clock.claim(frames_out, rate) else {
+            return false;
+        };
+        self.sink.output_audio(&obs::AudioFrame::interleaved_f32(
+            emit_buf,
             frames_out,
-            obs::SpeakerLayout::from_channels(fmt.channels as u32),
-            fmt.rate as u32,
-            obs::AudioFormat::Float,
+            obs::SpeakerLayout::from_channels(channels as u32),
+            rate,
             timestamp,
         ));
+        state.out_last.remember(emit_buf, channels);
 
-        state.out_last.remember_bytes(emitted, channels);
         let first_mapping = !state.mapping.has_output();
         finalize_audio_output(
             shared,
             state,
             timestamp,
             frames_out,
-            fmt.rate as u32,
-            chunk_pts_ns + stream_duration_ns as i64,
+            (rate, chunk_pts_ns + stream_duration_ns as i64),
         );
-        if use_speed_buf {
+        if used_speed {
             state
                 .mapping
                 .note_trimmed_chunk(stream_duration_ns, state.speed_trim.value());
         }
         if first_mapping {
-            // Video holds its first frame until this mapping exists and then
-            // has about one chunk to hand it over on time; a wake here beats
-            // waiting out its pacing sleep. `notify_all` takes no lock.
             shared.video.wake_all();
         }
         true
     }
 
-    /// One chunk of silence that decays out of the last real sample, on the
-    /// clock line the real audio left behind.
+    fn update_speed(
+        &mut self,
+        shared: &Shared,
+        state: &mut AudioState,
+        fill_ms: i32,
+        ctx: CycleCtx,
+    ) -> f32 {
+        let adaptive = shared.hot.adaptive_speed.load(Relaxed);
+        let max_speed = shared.hot.max_speed();
+        let (mode, target_ms) = if !adaptive {
+            (SpeedMode::Disabled, ctx.buf_target_ms)
+        } else if ctx.low_latency {
+            (
+                SpeedMode::LowLatency {
+                    target_ms: ctx.ll_target_ms,
+                },
+                ctx.ll_target_ms,
+            )
+        } else {
+            let wm = shared.hot.watermarks();
+            (SpeedMode::Buffered { wm, max_speed }, wm.target_ms)
+        };
+
+        let now_us = (self.now_us)();
+        let recovery_active = super::audio_recovery_active(state, now_us);
+        let speed = self.speed.update(
+            fill_ms,
+            &mut state.speed_trim,
+            SpeedInputs {
+                mode,
+                now_us,
+                recovery_active,
+            },
+        );
+        shared.conn.set_current_speed(speed);
+
+        if let Some(report) = state.drain.observe(DrainSample {
+            fill_ms,
+            target_ms,
+            speed,
+            max_speed,
+            now_us,
+        }) {
+            irl_warn!(
+                "Audio buffer stuck at {}ms (target {}ms) with playback at +{:.0}% for {}s: \
+the sender is delivering faster than real time, so the buffer cannot drain and latency stays here. \
+Video stays in sync with it; check the sender's frame rate and clock",
+                report.fill_ms,
+                target_ms,
+                (speed - 1.0) * 100.0,
+                report.stuck_s
+            );
+        }
+        speed
+    }
+
     fn emit_concealment_silence(
         &mut self,
         shared: &Shared,
         state: &mut AudioState,
-        frames: i32,
-        fmt: &BufferFormat,
+        ctx: CycleCtx,
     ) -> bool {
-        let silence_bytes = frames as usize * fmt.frame_size;
-        ensure_scratch(&mut self.pump_scratch, silence_bytes);
+        let frames = ctx.base_samples as u32;
+        let channels = ctx.fmt.channels();
+        let rate = ctx.fmt.rate();
+        let samples = frames as usize * channels;
+        ensure_scratch(&mut self.pump_scratch, samples);
 
-        let channels = fmt.channels as usize;
-        let rate = fmt.rate;
         let last = state.out_last;
-        self.float
-            .edit(&mut self.pump_scratch[..silence_bytes], |pcm| {
-                dsp::shape_silence_from_last(pcm, channels, rate, &last);
-            });
-        // Only the first concealment chunk decays from real audio;
-        // subsequent ones are pure silence.
+        dsp::shape_silence_from_last(&mut self.pump_scratch[..samples], channels, rate, &last);
         state.out_last.forget();
 
-        let timestamp = state.clock.claim(frames as u32, fmt.rate as u32);
-        self.sink.output_audio(&obs::AudioFrame::interleaved(
-            &self.pump_scratch[..silence_bytes],
-            frames as u32,
-            obs::SpeakerLayout::from_channels(fmt.channels as u32),
-            fmt.rate as u32,
-            obs::AudioFormat::Float,
+        let Some(timestamp) = state.clock.claim(frames, rate) else {
+            return false;
+        };
+        self.sink.output_audio(&obs::AudioFrame::interleaved_f32(
+            &self.pump_scratch[..samples],
+            frames,
+            obs::SpeakerLayout::from_channels(channels as u32),
+            rate,
             timestamp,
         ));
-
-        // Stream PTS does not advance during concealment: the video mapping
-        // offset grows by the outage length, which matches the real playout
-        // delay until the hidden trim pulls it back.
         let pts_end_ns = state.mapping.pts_end_ns();
-        finalize_audio_output(
-            shared,
-            state,
-            timestamp,
-            frames as u32,
-            fmt.rate as u32,
-            pts_end_ns,
-        );
+        finalize_audio_output(shared, state, timestamp, frames, (rate, pts_end_ns));
         true
     }
+}
 
-    /// Stretch or shrink one chunk by `speed` through the persistent output
-    /// resampler. Returns the output frame count, or `None` to fall back to the
-    /// unmodified input chunk.
-    ///
-    /// A free function rather than a method because it writes `speed_scratch`
-    /// while reading `pump_scratch`, which a `&mut self` receiver would not
-    /// allow.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_output_speed(
-        swr: &mut Option<Resampler>,
-        scratch: &mut Vec<u8>,
-        carry: &mut SpeedCarry,
-        input: &[u8],
-        in_frames: i32,
-        rate: i32,
-        channels: i32,
-        speed: f32,
-    ) -> Option<i32> {
-        // Rebuild when the format moved; a failed build leaves `None`, so the
-        // next chunk retries.
-        if swr
-            .as_ref()
-            .is_none_or(|s| !s.matches_params(rate, channels))
-        {
-            *swr = Resampler::passthrough_f32(rate, channels).ok();
-        }
-        let swr = swr.as_mut()?;
+fn snapshot_buffer(shared: &Shared) -> Option<BufferSnapshot> {
+    let guard = shared.audio_buf();
+    let buf = guard.as_ref()?;
+    Some(BufferSnapshot {
+        fmt: buf.format(),
+        target_ms: buf.target_ms(),
+        peek: buf.peek_state(),
+    })
+}
 
-        // Whole samples per chunk with the fractional remainder carried into
-        // the next one: rounding each chunk independently quantises the applied
-        // speed to multiples of 1/in_frames (~0.1 % at 1024 frames), which is
-        // the entire range the deadband slope and most of the trim live in.
-        let desired = carry.output_frames(in_frames, speed);
-        if desired != in_frames && swr.set_compensation(desired - in_frames, desired).is_err() {
-            return None;
-        }
-
-        let mut max_out = swr.out_samples(in_frames);
-        if max_out < desired {
-            max_out = desired;
-        }
-        max_out += 32;
-
-        let need = max_out as usize * channels as usize * dsp::SAMPLE_BYTES;
-        ensure_scratch(scratch, need);
-
-        let got = swr
-            .convert_interleaved(&mut scratch[..need], max_out, input, in_frames)
-            .ok()?;
-        if got <= 0 { None } else { Some(got) }
+fn set_short_fade_in(state: &mut AudioState) {
+    if !matches!(
+        state.fade,
+        AudioFade::StartRampIn | AudioFade::RampIn { .. }
+    ) {
+        state.fade = AudioFade::ShortIn;
     }
 }
 
-/// The jitter buffer's format, read once per pump cycle.
-struct BufferFormat {
-    rate: i32,
-    channels: i32,
-    bytes_per_sample: i32,
-    frame_size: usize,
-    /// The buffer's own target, which `AudioBuffer::resize` moves. Not the
-    /// same quantity as the config's target in the hot watermarks.
-    target_ms: i32,
+fn apply_low_latency_cut(
+    shared: &Shared,
+    state: &mut AudioState,
+    mut fill_ms: i32,
+    ctx: CycleCtx,
+) -> i32 {
+    if state.fade == AudioFade::LowLatencyCutOut {
+        let chunk_ms = (ctx.chunk_ns / 1_000_000) as i32;
+        let keep_ms = ctx.ll_target_ms + chunk_ms;
+        let (trimmed, post) = shared
+            .audio_buf()
+            .as_mut()
+            .map_or((0, None), |buf| buf.trim_to_keep_ms(keep_ms, 1));
+        if trimmed > 0 {
+            shared
+                .conn
+                .audible_skipped_chunks
+                .fetch_add(trimmed as u64, Relaxed);
+            let post_ms = post.map_or(0, |s| s.fill_ms);
+            irl_warn!(
+                "Low-latency audio: skipped {}ms of backlog to keep latency down (fill {}ms, now {}ms)",
+                fill_ms - post_ms,
+                fill_ms,
+                post_ms
+            );
+            fill_ms = post_ms;
+        }
+        state.fade = AudioFade::ShortIn;
+    } else if ctx.low_latency && fill_ms > consts::AUDIO_LL_MAX_FILL_MS + state.hold_ms {
+        state.fade = AudioFade::LowLatencyCutOut;
+    }
+    fill_ms
 }
 
-impl BufferFormat {
-    fn of(shared: &Shared) -> Option<Self> {
-        let guard = shared.audio_buf();
-        let buf = guard.as_ref()?;
-        Some(Self {
-            rate: buf.sample_rate(),
-            channels: buf.channels(),
-            bytes_per_sample: buf.bytes_per_sample(),
-            frame_size: buf.frame_size(),
-            target_ms: buf.target_ms(),
-        })
+fn choose_read_frames(state: &mut AudioState, buffered_frames: i64, ctx: CycleCtx) -> i32 {
+    if !state.align_read_pending || ctx.low_latency {
+        return ctx.base_samples;
+    }
+    state.align_read_pending = false;
+    let target_frames = i64::from(ctx.buf_target_ms) * i64::from(ctx.fmt.rate()) / 1000;
+    let aligned = timing::aligning_read_frames(buffered_frames, target_frames, ctx.base_samples);
+    if aligned != ctx.base_samples {
+        irl_debug!(
+            "Aligning audio read to the target: {aligned} frames instead of {}",
+            ctx.base_samples
+        );
+    }
+    aligned
+}
+
+fn apply_fade(state: &mut AudioState, pcm: &mut [f32], channels: usize, rate: u32) {
+    let total = rate * consts::FADE_DURATION_MS as u32 / 1000;
+    match state.fade {
+        AudioFade::None => {}
+        AudioFade::LowLatencyCutOut => dsp::apply_fade_out(pcm, channels, rate),
+        AudioFade::StartRampIn => {
+            let rem = dsp::apply_fade_in_ramp(pcm, channels, total, total);
+            state.fade = if rem > 0 {
+                AudioFade::RampIn { remaining: rem }
+            } else {
+                AudioFade::None
+            };
+        }
+        AudioFade::RampIn { remaining } => {
+            let rem = dsp::apply_fade_in_ramp(pcm, channels, remaining, total);
+            state.fade = if rem > 0 {
+                AudioFade::RampIn { remaining: rem }
+            } else {
+                AudioFade::None
+            };
+        }
+        AudioFade::ShortIn => {
+            dsp::apply_fade_in(pcm, channels, rate);
+            state.fade = AudioFade::None;
+        }
     }
 }
 
-/// Stand the low-latency output clock down until real audio returns.
-///
-/// Low-latency mode emits no concealment, so an empty input cannot advance the
-/// sample counter, and the stall check reads the still clock as a stalled
-/// audio thread. Restarting the clock there would trip again one lead later,
-/// for as long as the input stays silent.
-///
-/// Drop the stale mapping instead and let the normal prime path establish one
-/// new clock when a real chunk arrives. Counted as an underrun. Buffered mode
-/// never gets here: its concealment keeps the counter moving, so a late clock
-/// there really is an output-side stall.
+fn apply_output_speed(
+    swr: &mut Option<SpeedResampler>,
+    scratch: &mut Vec<f32>,
+    carry: &mut SpeedCarry,
+    input: &[f32],
+    (in_frames, fmt, speed): (i32, AudioFormat, f32),
+) -> Option<i32> {
+    let rate = fmt.rate() as i32;
+    let channels = fmt.channels() as i32;
+    if swr.as_ref().is_none_or(|s| !s.matches(rate, channels)) {
+        *swr = SpeedResampler::new(rate, channels).ok();
+    }
+    let swr = swr.as_mut()?;
+
+    let desired = carry.output_frames(in_frames, speed);
+    if desired != in_frames && swr.set_compensation(desired - in_frames, desired).is_err() {
+        return None;
+    }
+    let max_out = swr.out_samples(in_frames).max(desired) + 32;
+    let need = max_out as usize * fmt.channels();
+    ensure_scratch(scratch, need);
+
+    let got = swr
+        .convert(&mut scratch[..need], max_out, input, in_frames)
+        .ok()?;
+    (got > 0).then_some(got)
+}
+
 fn suspend_low_latency_clock(shared: &Shared, state: &mut AudioState, lag_ns: u64, now_us: u64) {
     state.clock.stand_down();
     state.mapping.clear();
-    state.conceal_fade_pending = true;
-
+    set_short_fade_in(state);
     shared.conn.audio_underruns.fetch_add(1, Relaxed);
     super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
     irl_warn!(
@@ -641,52 +534,34 @@ fn suspend_low_latency_clock(shared: &Shared, state: &mut AudioState, lag_ns: u6
     );
 }
 
-/// Before playback primes, nothing has been audible yet, so excess startup
-/// backlog can be dropped for free. This is the only trim path. Once audio is
-/// live, content is never skipped: the read loop stops ingesting above a fill
-/// ceiling (transport backpressure) and playback bleeds the backlog off at up
-/// to the Catch-Up Speed.
-///
-/// `chunk_ns` and `lead_ns` are the pump's for this cycle: one output chunk
-/// and the lead kept ahead of wall clock.
 fn maybe_trim_hidden_backlog(
     shared: &Shared,
     state: &AudioState,
-    fill_ms: i32,
-    chunk_count: usize,
-    low_latency: bool,
-    chunk_ns: u64,
-    lead_ns: u64,
+    peek: BufferState,
+    ctx: CycleCtx,
 ) -> bool {
-    if !shared.hot.adaptive_speed.load(Relaxed) {
+    if !shared.hot.adaptive_speed.load(Relaxed)
+        || ctx.low_latency
+        || state.clock.is_primed()
+        || peek.chunk_count <= 1
+    {
         return false;
     }
-    if low_latency || state.clock.is_primed() {
-        return false;
-    }
-    if chunk_count <= 1 {
-        return false;
-    }
-
-    // Keep enough to satisfy the prime threshold, which includes the OBS-side
-    // lead.
     let target_ms = shared.hot.watermarks().target_ms;
-    let keep_ms = target_ms + (chunk_ns / 1_000_000) as i32 + (lead_ns / 1_000_000) as i32;
-    if fill_ms <= keep_ms + consts::AUDIO_TRIM_TRIGGER_MS {
+    let keep_ms = target_ms + (ctx.chunk_ns / 1_000_000) as i32 + (ctx.lead_ns / 1_000_000) as i32;
+    if peek.fill_ms <= keep_ms + consts::AUDIO_TRIM_TRIGGER_MS {
         return false;
     }
-
-    let (trimmed, post) = {
-        let mut guard = shared.audio_buf();
-        match guard.as_mut() {
-            Some(buf) => buf.trim_to_keep_ms(keep_ms, 1),
-            None => return false,
-        }
+    let Some((trimmed, post)) = shared
+        .audio_buf()
+        .as_mut()
+        .map(|buf| buf.trim_to_keep_ms(keep_ms, 1))
+    else {
+        return false;
     };
     if trimmed == 0 {
         return false;
     }
-
     irl_info!(
         "Audio trim: dropped {} hidden buffered chunk{} before playback (fill={}ms target={}ms)",
         trimmed,
@@ -697,23 +572,20 @@ fn maybe_trim_hidden_backlog(
     true
 }
 
-/// Publish the playout mapping for a chunk of `frames` submitted at
-/// `timestamp` whose content ends at stream PTS `pts_end_ns`, and count it.
 fn finalize_audio_output(
     shared: &Shared,
     state: &mut AudioState,
     timestamp: u64,
     frames: u32,
-    rate: u32,
-    pts_end_ns: i64,
+    (rate, pts_end_ns): (u32, i64),
 ) {
     let obs_end_ns = timestamp + timing::frames_to_ns(u64::from(frames), rate);
     state.mapping.publish(obs_end_ns, pts_end_ns);
     shared.conn.total_audio_frames.fetch_add(1, Relaxed);
 }
 
-fn ensure_scratch(buf: &mut Vec<u8>, need: usize) {
+fn ensure_scratch(buf: &mut Vec<f32>, need: usize) {
     if buf.len() < need {
-        buf.resize(need, 0);
+        buf.resize(need, 0.0);
     }
 }

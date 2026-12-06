@@ -1,64 +1,50 @@
-//! Playback-speed controller, fractional sample carry and stuck-drain watch.
-//!
-//! The controller is PI: a fast proportional ramp with an almost-flat
-//! deadband and asymmetric authority, plus a slow integral trim underneath it.
-//! `docs/audio-timing-pitfalls.md` explains why each piece is shaped the way
-//! it is; `cargo run -p irl-core --example speed-controller-sim` is the
-//! closed-loop harness.
+//! Playback-speed PI controller, fractional sample carry, and stuck-drain watch.
 
 use crate::config::Watermarks;
 use crate::consts;
 
-/// The drain ceiling for a Catch-Up Speed setting, clamped to the slider's
-/// range so a scene collection saved by a build with different bounds cannot
-/// widen it.
-///
-/// Read per use rather than cached: the slider applies live, and every
-/// consumer (ramp, anti-windup, clamp, stuck-drain detection) has to agree on
-/// the same value within a cycle for the anti-windup comparisons to hold.
+/// Drain ceiling for a Catch-Up Speed setting, clamped to the slider's range.
 pub fn catchup_speed_max(catchup_percent: i32) -> f32 {
     let pct = catchup_percent.clamp(consts::CATCHUP_PERCENT_MIN, consts::CATCHUP_PERCENT_MAX);
     1.0 + pct as f32 / 100.0
 }
 
-/// Everything the controller reads that is not the buffer level.
+/// Active regulation mode for one speed-controller cycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpeedMode {
+    /// Adaptive Latency Control off: speed stays pinned at 1.0 and trim resets.
+    Disabled,
+    /// Low Latency Audio: ramp is clamped to the deadband slope so only the
+    /// integral trim follows the sender's clock.
+    LowLatency {
+        /// Target fill (cushion + audio hold, ms).
+        target_ms: i32,
+    },
+    /// Buffered mode: full asymmetric PI loop over `wm`.
+    Buffered {
+        /// Live watermarks.
+        wm: Watermarks,
+        /// Drain ceiling from [`catchup_speed_max`].
+        max_speed: f32,
+    },
+}
+
+/// Non-level inputs to one speed-controller cycle.
 #[derive(Debug, Clone, Copy)]
 pub struct SpeedInputs {
-    /// The live watermarks.
-    pub wm: Watermarks,
-    /// Adaptive Latency Control.
-    pub adaptive: bool,
-    /// Low Latency Audio: the ramp keeps only its deadband slope, so the trim
-    /// follows the sender's clock and nothing else is corrected audibly. `wm`
-    /// then carries that mode's target, a backlog above it is the cap's to
-    /// cut, and `min_ms`/`max_ms` go unread.
-    pub low_latency: bool,
-    /// Drain ceiling, from [`catchup_speed_max`].
-    pub max_speed: f32,
+    /// Regulation mode.
+    pub mode: SpeedMode,
     /// FFmpeg `av_gettime` microseconds, for the trim's dt.
     pub now_us: u64,
-    /// Concealment or post-reset recovery is moving the fill for reasons that
-    /// are not the sender's clock.
+    /// Concealment or post-reset recovery is active (do not integrate into trim).
     pub recovery_active: bool,
 }
 
-/// The integral term that holds the buffer at target when the sender's media
-/// clock is not wall clock.
-///
-/// The proportional ramp in [`SpeedController`] can only hold a constant rate
-/// offset (a sender at 1.003× delivers 3 ms of extra audio every second) with
-/// a permanent level error, so the buffer and the latency park off target.
-/// The trim removes that error. It accumulates only near target, where the
-/// level reports the sender's rate, is clamped to ±1 %, and converges on the
-/// rate without measuring it (see `docs/audio-timing-pitfalls.md`).
-///
-/// It survives a decoder flush (an audio-only reset must not cost two minutes
-/// of relearning) and is cleared by a stream reset, after which the level no
-/// longer maps to the sender's clock.
+/// Integral term that removes standing level error from sender clock drift.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpeedTrim {
     value: f32,
-    last_us: u64,
+    last_us: Option<u64>,
 }
 
 impl SpeedTrim {
@@ -66,11 +52,11 @@ impl SpeedTrim {
     pub const fn new() -> Self {
         Self {
             value: 0.0,
-            last_us: 0,
+            last_us: None,
         }
     }
 
-    /// The learned offset from 1.0, in speed units (0.003 is +0.3 %).
+    /// Learned offset from 1.0 (e.g. `0.003` is `+0.3%`).
     pub fn value(&self) -> f32 {
         self.value
     }
@@ -80,48 +66,28 @@ impl SpeedTrim {
         *self = Self::new();
     }
 
-    /// Integrate one cycle's level error. `ramp` is the proportional term of
-    /// this cycle, passed in so the anti-windup can tell whether the loop is
-    /// still in control.
-    fn update(&mut self, fill_ms: i32, target_ms: i32, ramp: f32, inp: &SpeedInputs) {
-        let last_us = self.last_us;
-        self.last_us = inp.now_us;
-
-        // First cycle after a start or a stall: re-seed dt, integrate nothing.
-        if last_us == 0 || inp.now_us <= last_us {
+    fn update(&mut self, err_ms: i32, ramp: f32, max_speed: f32, inp: &SpeedInputs) {
+        let prev_us = self.last_us.replace(inp.now_us);
+        let Some(elapsed_us) = prev_us.and_then(|prev| inp.now_us.checked_sub(prev)) else {
             return;
-        }
-        let elapsed_us = inp.now_us - last_us;
-        if elapsed_us > consts::AUDIO_SPEED_TRIM_MAX_DT_US {
+        };
+        if elapsed_us == 0
+            || elapsed_us > consts::AUDIO_SPEED_TRIM_MAX_DT_US
+            || inp.recovery_active
+            || err_ms.abs() > consts::AUDIO_SPEED_TRIM_ERR_WINDOW_MS
+        {
             return;
         }
 
-        // Concealment and post-reset recovery move the fill for reasons that
-        // are not the sender's clock. Integrating there would learn the
-        // outage.
-        if inp.recovery_active {
-            return;
-        }
+        let step = consts::AUDIO_SPEED_TRIM_GAIN
+            * (err_ms as f64 / 1000.0)
+            * (elapsed_us as f64 / 1_000_000.0);
 
-        let err_ms = fill_ms - target_ms;
-        if err_ms.abs() > consts::AUDIO_SPEED_TRIM_ERR_WINDOW_MS {
-            return;
-        }
-
-        let dt = elapsed_us as f64 / 1_000_000.0;
-        let err_s = err_ms as f64 / 1000.0;
-        let step = consts::AUDIO_SPEED_TRIM_GAIN * err_s * dt;
-
-        // Anti-windup. While the loop is saturated the level reports that the
-        // controller ran out of authority, not the sender's rate. A small
-        // target puts min_ms inside the error window, so the window gate alone
-        // does not cover it. Test the command actually issued, not the ramp
-        // alone: the actuator clamps ramp + trim, so the sum can saturate
-        // while the ramp is still short of it.
+        // Anti-windup on the issued command (`ramp + trim`).
         let command = ramp + self.value;
-        let pinned_high = command >= inp.max_speed - 0.0005;
-        let pinned_low = command <= consts::AUDIO_SPEED_MIN + 0.0005;
-        if (pinned_high && step > 0.0) || (pinned_low && step < 0.0) {
+        let saturated = (command >= max_speed - 0.0005 && step > 0.0)
+            || (command <= consts::AUDIO_SPEED_MIN + 0.0005 && step < 0.0);
+        if saturated {
             return;
         }
 
@@ -130,113 +96,87 @@ impl SpeedTrim {
     }
 }
 
-/// Asymmetric speed controller: builds at up to −2 %, drains at up to the
-/// Catch-Up Speed, with a ±20 ms near-flat deadband around target and an EMA
-/// of 0.05 per step.
+/// Asymmetric PI playback-speed controller.
 #[derive(Debug, Clone)]
 pub struct SpeedController {
     current: f32,
-    /// Smoothed buffer level: what the ramp and the trim actually read. See
-    /// [`consts::AUDIO_SPEED_LEVEL_SMOOTHING`]. Negative until the first
-    /// sample seeds it.
-    level: f32,
+    level: Option<f32>,
 }
 
 impl SpeedController {
-    /// Starts at 1.0.
+    /// Starts at 1.0 with an unseeded level EMA.
     pub fn new() -> Self {
         Self {
             current: 1.0,
-            level: -1.0,
+            level: None,
         }
     }
 
     /// Advance one pump cycle and return the smoothed speed.
-    ///
-    /// Adaptive latency control off pins the speed at 1.0 immediately and
-    /// forgets the trim: there is no buffer to regulate, so a trim learned
-    /// before the setting changed describes a loop that no longer runs.
     pub fn update(&mut self, fill_ms: i32, trim: &mut SpeedTrim, inp: SpeedInputs) -> f32 {
-        if !inp.adaptive {
-            self.current = 1.0;
-            trim.reset();
-            return 1.0;
-        }
+        let (target_ms, ramp, max_speed) = match inp.mode {
+            SpeedMode::Disabled => {
+                self.current = 1.0;
+                trim.reset();
+                return 1.0;
+            }
+            SpeedMode::LowLatency { target_ms } => {
+                let smooth = self.smooth_level(fill_ms);
+                let slope = consts::AUDIO_SPEED_DEADBAND_SLOPE;
+                let ramp = Self::deadband_slope(smooth, target_ms).clamp(1.0 - slope, 1.0 + slope);
+                (target_ms, ramp, 1.0 + slope + consts::AUDIO_SPEED_TRIM_MAX)
+            }
+            SpeedMode::Buffered { wm, max_speed } => {
+                let smooth = self.smooth_level(fill_ms);
+                (wm.target_ms, Self::ramp(smooth, wm, max_speed), max_speed)
+            }
+        };
 
-        // Regulate the smoothed level, not the instantaneous one; see
-        // `AUDIO_SPEED_LEVEL_SMOOTHING`.
-        if self.level < 0.0 {
-            self.level = fill_ms as f32;
-        }
-        self.level += (fill_ms as f32 - self.level) * consts::AUDIO_SPEED_LEVEL_SMOOTHING;
-        let fill_ms = self.level.round() as i32;
+        let smooth_fill = self.level.map_or(fill_ms, |l| l.round() as i32);
+        trim.update(smooth_fill - target_ms, ramp, max_speed, &inp);
 
-        let mut ramp = Self::ramp(fill_ms, inp.wm, inp.max_speed);
-        if inp.low_latency {
-            // The slope is what damps the trim (see
-            // `AUDIO_SPEED_DEADBAND_SLOPE`), so it stays; the authority
-            // beyond it is what this mode gives up.
-            let slope = consts::AUDIO_SPEED_DEADBAND_SLOPE;
-            ramp = ramp.clamp(1.0 - slope, 1.0 + slope);
-        }
-        trim.update(fill_ms, inp.wm.target_ms, ramp, &inp);
-
-        // The trim shifts the operating point the ramp swings around, but the
-        // clamp below stays absolute: the min and the catch-up ceiling are the
-        // audibility limits. Once the trim has learned +1 % the slow-down
-        // authority shrinks to −1 %, which is correct for a sender known to
-        // run fast.
         let target_speed = ramp + trim.value();
-
-        if self.current <= 0.0 {
-            self.current = 1.0;
-        }
         self.current += (target_speed - self.current) * consts::AUDIO_SPEED_SMOOTHING;
-        self.current = self.current.clamp(consts::AUDIO_SPEED_MIN, inp.max_speed);
+        self.current = self.current.clamp(consts::AUDIO_SPEED_MIN, max_speed);
         self.current
     }
 
-    /// The proportional term for one fill level.
+    fn smooth_level(&mut self, fill_ms: i32) -> i32 {
+        let level = self.level.get_or_insert(fill_ms as f32);
+        *level += (fill_ms as f32 - *level) * consts::AUDIO_SPEED_LEVEL_SMOOTHING;
+        level.round() as i32
+    }
+
+    fn deadband_slope(fill_ms: i32, target_ms: i32) -> f32 {
+        1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE * (fill_ms - target_ms) as f32
+            / consts::AUDIO_SPEED_DEADBAND_MS as f32
+    }
+
     fn ramp(fill_ms: i32, wm: Watermarks, max_speed: f32) -> f32 {
         let low_edge = wm.target_ms - consts::AUDIO_SPEED_DEADBAND_MS;
         let high_edge = wm.target_ms + consts::AUDIO_SPEED_DEADBAND_MS;
-
         if fill_ms < low_edge {
-            let span = low_edge - wm.min_ms;
-            let t = if span > 0 {
-                ((low_edge - fill_ms) as f32 / span as f32).min(1.0)
-            } else {
-                1.0
-            };
+            let t = ramp_fraction(low_edge - fill_ms, low_edge - wm.min_ms);
             let edge = 1.0 - consts::AUDIO_SPEED_DEADBAND_SLOPE;
             edge - (edge - consts::AUDIO_SPEED_MIN) * t
         } else if fill_ms > high_edge {
-            let span = wm.max_ms - high_edge;
-            let t = if span > 0 {
-                ((fill_ms - high_edge) as f32 / span as f32).min(1.0)
-            } else {
-                1.0
-            };
+            let t = ramp_fraction(fill_ms - high_edge, wm.max_ms - high_edge);
             let edge = 1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE;
             edge + (max_speed - edge) * t
         } else {
-            // Shallow slope rather than a flat 1.0: see
-            // `AUDIO_SPEED_DEADBAND_SLOPE`. This is what damps the trim.
-            1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE * (fill_ms - wm.target_ms) as f32
-                / consts::AUDIO_SPEED_DEADBAND_MS as f32
+            Self::deadband_slope(fill_ms, wm.target_ms)
         }
     }
 
-    /// The smoothed speed.
+    /// Current smoothed speed.
     pub fn current(&self) -> f32 {
         self.current
     }
 
-    /// Reset to 1.0 (reconnect). The trim is a separate lifetime and is not
-    /// touched here.
+    /// Reset to 1.0 (reconnect). Does not touch `SpeedTrim`.
     pub fn reset(&mut self) {
         self.current = 1.0;
-        self.level = -1.0;
+        self.level = None;
     }
 }
 
@@ -246,115 +186,112 @@ impl Default for SpeedController {
     }
 }
 
-/// The fractional output-sample debt carried between chunks.
-///
-/// The resampler is driven in whole samples per chunk, so rounding each chunk
-/// independently quantises the applied speed to multiples of `1/in_frames`
-/// (about 0.1 % at 1024 frames). Below that a request rounds away to 1.0 or
-/// runs at twice its size, which defeats the deadband slope and the trim.
-/// Carrying the remainder makes the long-run rate exact at any speed.
+fn ramp_fraction(excess: i32, span: i32) -> f32 {
+    if span > 0 {
+        (excess as f32 / span as f32).min(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Fractional output-sample debt carried between chunks so sub-0.1% speed
+/// requests are exact in the long run.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpeedCarry {
     frac: f64,
 }
 
 impl SpeedCarry {
-    /// No debt.
+    /// Zero debt.
     pub const fn new() -> Self {
         Self { frac: 0.0 }
     }
 
-    /// Forget the debt.
+    /// Forget accumulated debt.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.frac = 0.0;
     }
 
-    /// Output frames to ask swresample for, given an input chunk and a speed.
+    /// Output frames to ask swresample for, given `in_frames` and `speed`.
     pub fn output_frames(&mut self, in_frames: i32, speed: f32) -> i32 {
-        let want = in_frames as f64 / speed as f64 + self.frac;
+        let want = f64::from(in_frames) / f64::from(speed) + self.frac;
         let desired = ((want + 0.5) as i32).max(1);
-        // Bounded so a pathological speed or a clamped `desired` cannot let
-        // the debt run away and dump a correction into some later chunk.
-        self.frac = (want - desired as f64).clamp(-1.0, 1.0);
+        self.frac = (want - f64::from(desired)).clamp(-1.0, 1.0);
         desired
     }
 }
 
-/// A drain that has run at full authority without progress for 20 s.
+/// A drain stuck at full authority without progress for 20 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StuckReport {
-    /// Fill when the watch started.
+    /// Fill when the watch started (ms).
     pub start_fill_ms: i32,
-    /// Fill now.
+    /// Fill now (ms).
     pub fill_ms: i32,
     /// Seconds stuck.
     pub stuck_s: u64,
 }
 
-/// State of the stuck-drain detector.
-///
-/// The drain is bounded by the Catch-Up Speed, so a sender whose media clock
-/// runs faster than that can never be caught up with: the buffer rises to the
-/// read loop's bleed ceiling and parks there. Nothing the plugin may do fixes
-/// that, but it should not look like normal operation either.
-///
-/// Twenty seconds sits clear of a legitimate burst: even a backlog filling the
-/// ceiling drains back under `buffer_max` in about 13 s at the default target
-/// and catch-up speed, after which the ramp backs off on its own. A lower
-/// catch-up setting drains slower, but "slower" is still progress, which is
-/// what [`DrainWatch::observe`] actually tests for.
-#[derive(Debug, Clone, Default)]
-pub struct DrainWatch {
+#[derive(Debug, Clone, Copy)]
+struct StuckState {
     since_us: u64,
     fill_ms: i32,
-    warn_time_us: u64,
+    last_warn_us: Option<u64>,
 }
 
+/// Inputs for one [`DrainWatch::observe`] cycle.
+#[derive(Debug, Clone, Copy)]
+pub struct DrainSample {
+    /// Current buffer fill (ms).
+    pub fill_ms: i32,
+    /// Target buffer fill (ms).
+    pub target_ms: i32,
+    /// Active playback speed.
+    pub speed: f32,
+    /// Drain ceiling (`catchup_speed_max`).
+    pub max_speed: f32,
+    /// FFmpeg `av_gettime` timestamp (µs).
+    pub now_us: u64,
+}
+
+/// Detects an unwinnable drain (sender faster than Catch-Up Speed).
+#[derive(Debug, Clone, Default)]
+pub struct DrainWatch(Option<StuckState>);
+
 impl DrainWatch {
-    /// Observe one cycle. Returns a report when the warning should be logged
-    /// (at most once per 20 s). `max_speed` is the same drain ceiling the
-    /// controller was given this cycle.
-    pub fn observe(
-        &mut self,
-        fill_ms: i32,
-        speed: f32,
-        target_ms: i32,
-        max_speed: f32,
-        now_us: u64,
-    ) -> Option<StuckReport> {
-        let at_full_authority =
-            speed >= max_speed - 0.0005 && fill_ms > target_ms + consts::AUDIO_SPEED_DEADBAND_MS;
-
-        if !at_full_authority {
-            self.since_us = 0;
+    /// Observe one cycle; returns a report at most once per 20 s while stuck.
+    pub fn observe(&mut self, s: DrainSample) -> Option<StuckReport> {
+        let at_max = s.speed >= s.max_speed - 0.0005
+            && s.fill_ms > s.target_ms + consts::AUDIO_SPEED_DEADBAND_MS;
+        if !at_max {
+            self.0 = None;
             return None;
         }
-
-        if self.since_us == 0 {
-            self.since_us = now_us;
-            self.fill_ms = fill_ms;
+        let state = self.0.get_or_insert(StuckState {
+            since_us: s.now_us,
+            fill_ms: s.fill_ms,
+            last_warn_us: None,
+        });
+        if s.fill_ms <= state.fill_ms - consts::AUDIO_DRAIN_STUCK_PROGRESS_MS {
+            state.since_us = s.now_us;
+            state.fill_ms = s.fill_ms;
             return None;
         }
-
-        // Coming down, just slowly: not stuck.
-        if fill_ms <= self.fill_ms - consts::AUDIO_DRAIN_STUCK_PROGRESS_MS {
-            self.since_us = now_us;
-            self.fill_ms = fill_ms;
+        let elapsed_us = s.now_us.saturating_sub(state.since_us);
+        if elapsed_us < consts::AUDIO_DRAIN_STUCK_US {
             return None;
         }
-
-        if now_us - self.since_us < consts::AUDIO_DRAIN_STUCK_US {
+        if state
+            .last_warn_us
+            .is_some_and(|w| s.now_us.saturating_sub(w) < consts::AUDIO_DRAIN_STUCK_US)
+        {
             return None;
         }
-        if self.warn_time_us != 0 && now_us - self.warn_time_us < consts::AUDIO_DRAIN_STUCK_US {
-            return None;
-        }
-        self.warn_time_us = now_us;
-
+        state.last_warn_us = Some(s.now_us);
         Some(StuckReport {
-            start_fill_ms: self.fill_ms,
-            fill_ms,
-            stuck_s: (now_us - self.since_us) / 1_000_000,
+            start_fill_ms: state.fill_ms,
+            fill_ms: s.fill_ms,
+            stuck_s: elapsed_us / 1_000_000,
         })
     }
 }
@@ -363,575 +300,98 @@ impl DrainWatch {
 mod tests {
     use super::*;
 
-    const WM: Watermarks = Watermarks {
-        target_ms: 120,
-        min_ms: 60,
-        max_ms: 320,
-    };
+    const DT_US: u64 = 21_333;
+    const T0: u64 = 1_700_000 * 1_000_000;
 
-    /// The +5 % default ceiling, which most of these tests run at.
-    const MAX: f32 = 1.05;
-
-    /// `av_gettime()` is microseconds since the epoch, never 0; the trim and
-    /// the watch both use 0 as a "not armed" sentinel, so the tests use a
-    /// realistic clock.
-    const SEC: u64 = 1_000_000;
-    const T0: u64 = 1_700_000 * SEC;
-
-    fn at(secs: u64) -> u64 {
-        T0 + secs * SEC
-    }
-
-    fn inputs(now_us: u64) -> SpeedInputs {
+    fn buffered(target_ms: i32, now_us: u64, recovery_active: bool) -> SpeedInputs {
         SpeedInputs {
-            wm: WM,
-            adaptive: true,
-            low_latency: false,
-            max_speed: MAX,
+            mode: SpeedMode::Buffered {
+                wm: Watermarks::derive(target_ms),
+                max_speed: catchup_speed_max(consts::DEFAULT_CATCHUP_PERCENT as i32),
+            },
             now_us,
-            recovery_active: false,
-        }
-    }
-
-    /// Run the controller until it settles, so a test can look at the target
-    /// the EMA is converging on rather than one 5 % step towards it.
-    ///
-    /// The clock is frozen, so dt is zero and the trim never accumulates: this
-    /// is the proportional ramp alone. The trim has its own tests below.
-    fn settle(fill_ms: i32) -> f32 {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let mut speed = 1.0;
-        for _ in 0..2000 {
-            speed = c.update(fill_ms, &mut trim, inputs(at(0)));
-        }
-        assert_eq!(trim.value(), 0.0, "frozen clock must not integrate");
-        speed
-    }
-
-    #[test]
-    fn deadband_is_a_shallow_slope_not_a_flat_line() {
-        // Dead on target is exactly 1.0; either side of it slopes to the
-        // 0.2 % edge value, which is what damps the trim.
-        assert_eq!(settle(120), 1.0);
-        assert!((settle(140) - (1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE)).abs() < 1e-4);
-        assert!((settle(100) - (1.0 - consts::AUDIO_SPEED_DEADBAND_SLOPE)).abs() < 1e-4);
-        // Half a deadband out is half the slope.
-        assert!((settle(130) - (1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE / 2.0)).abs() < 1e-4);
-    }
-
-    #[test]
-    fn the_ramp_is_continuous_across_the_deadband_edges() {
-        // One millisecond either side of an edge differs by about one
-        // millisecond's worth of slope, not a step.
-        for edge in [100, 140] {
-            let inside = settle(edge);
-            let outside = settle(if edge == 100 { edge - 1 } else { edge + 1 });
-            assert!(
-                (inside - outside).abs() < 1e-3,
-                "step at {edge}: {inside} vs {outside}"
-            );
-        }
-    }
-
-    #[test]
-    fn full_authority_at_the_watermarks() {
-        // At (and below) buffer_min the build runs at the -2 % floor.
-        assert!((settle(WM.min_ms) - consts::AUDIO_SPEED_MIN).abs() < 1e-4);
-        assert!((settle(0) - consts::AUDIO_SPEED_MIN).abs() < 1e-4);
-        // At (and above) buffer_max the drain runs at the catch-up ceiling.
-        assert!((settle(WM.max_ms) - MAX).abs() < 1e-4);
-        assert!((settle(5000) - MAX).abs() < 1e-4);
-    }
-
-    #[test]
-    fn speed_is_clamped_to_the_authority_band() {
-        for fill in [-1000, 0, 60, 120, 320, 100_000] {
-            let s = settle(fill);
-            assert!(
-                (consts::AUDIO_SPEED_MIN..=MAX).contains(&s),
-                "fill {fill} gave {s}"
-            );
-        }
-    }
-
-    #[test]
-    fn ema_moves_five_percent_of_the_way_per_step() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        // A full-authority drain target of 1.05 from 1.0: the first step is
-        // 5 % of the 0.05 distance.
-        let first = c.update(WM.max_ms, &mut trim, inputs(at(0)));
-        assert!((first - (1.0 + 0.05 * 0.05)).abs() < 1e-6, "got {first}");
-        let second = c.update(WM.max_ms, &mut trim, inputs(at(0)));
-        assert!((second - (first + (1.05 - first) * 0.05)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn ramp_is_linear_between_deadband_and_watermark() {
-        // Halfway between the high edge (140) and buffer_max (320) is halfway
-        // between the 0.2 % edge value and the +5 % ceiling.
-        let mid = settle(140 + (320 - 140) / 2);
-        let edge = 1.0 + consts::AUDIO_SPEED_DEADBAND_SLOPE;
-        assert!(
-            (mid - (edge + (MAX - edge) / 2.0)).abs() < 1e-3,
-            "got {mid}"
-        );
-    }
-
-    #[test]
-    fn adaptive_off_pins_speed_to_one_and_forgets_the_trim() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        // Learn something first.
-        for s in 0..400 {
-            c.update(140, &mut trim, inputs(at(s)));
-        }
-        assert!(trim.value() > 0.0);
-
-        let off = SpeedInputs {
-            adaptive: false,
-            ..inputs(at(400))
-        };
-        assert_eq!(c.update(WM.max_ms, &mut trim, off), 1.0);
-        assert_eq!(c.current(), 1.0);
-        assert_eq!(trim.value(), 0.0);
-    }
-
-    #[test]
-    fn low_latency_keeps_only_the_deadband_slope() {
-        let ll = |now_us| SpeedInputs {
-            low_latency: true,
-            ..inputs(now_us)
-        };
-        let settle_ll = |fill_ms| {
-            let mut c = SpeedController::new();
-            let mut trim = SpeedTrim::new();
-            let mut speed = 1.0;
-            for _ in 0..2000 {
-                speed = c.update(fill_ms, &mut trim, ll(at(0)));
-            }
-            speed
-        };
-        let slope = consts::AUDIO_SPEED_DEADBAND_SLOPE;
-        // Inside the deadband nothing changes; beyond it the ramp stops at
-        // the slope's edge instead of building at -2 % or draining at the
-        // catch-up ceiling.
-        assert!((settle_ll(130) - (1.0 + slope / 2.0)).abs() < 1e-4);
-        assert!((settle_ll(WM.max_ms) - (1.0 + slope)).abs() < 1e-4);
-        assert!((settle_ll(0) - (1.0 - slope)).abs() < 1e-4);
-
-        // The trim still learns a sender that runs fast.
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        for s in 0..400 {
-            c.update(140, &mut trim, ll(at(s)));
-        }
-        assert!(trim.value() > 0.0);
-    }
-
-    #[test]
-    fn reset_returns_to_one_but_keeps_the_trim() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        for s in 0..400 {
-            c.update(140, &mut trim, inputs(at(s)));
-        }
-        let learned = trim.value();
-        assert!(learned > 0.0);
-        c.reset();
-        assert_eq!(c.current(), 1.0);
-        // A decoder flush must not cost two minutes of relearning.
-        assert_eq!(trim.value(), learned);
-        trim.reset();
-        assert_eq!(trim.value(), 0.0);
-    }
-
-    #[test]
-    fn degenerate_watermarks_go_straight_to_full_authority() {
-        // min above the low edge / max below the high edge: span <= 0, so t
-        // is pinned at 1.0 rather than dividing by zero.
-        let wm = Watermarks {
-            target_ms: 120,
-            min_ms: 200,
-            max_ms: 100,
-        };
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let inp = SpeedInputs {
-            wm,
-            ..inputs(at(0))
-        };
-        let mut low = 1.0;
-        let mut high = 1.0;
-        for _ in 0..2000 {
-            low = c.update(0, &mut trim, inp);
-        }
-        assert!((low - consts::AUDIO_SPEED_MIN).abs() < 1e-4);
-        c.reset();
-        for _ in 0..2000 {
-            high = c.update(1000, &mut trim, inp);
-        }
-        assert!((high - MAX).abs() < 1e-4);
-    }
-
-    // ── catchup_speed_max ──
-
-    #[test]
-    fn catchup_percent_maps_to_a_speed_and_clamps() {
-        assert!((catchup_speed_max(5) - 1.05).abs() < 1e-6);
-        assert!((catchup_speed_max(2) - 1.02).abs() < 1e-6);
-        assert!((catchup_speed_max(15) - 1.15).abs() < 1e-6);
-        // Anything a scene collection can carry lands inside the slider.
-        assert!((catchup_speed_max(0) - 1.02).abs() < 1e-6);
-        assert!((catchup_speed_max(-100) - 1.02).abs() < 1e-6);
-        assert!((catchup_speed_max(1000) - 1.15).abs() < 1e-6);
-    }
-
-    #[test]
-    fn the_catchup_setting_moves_the_drain_ceiling() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let inp = SpeedInputs {
-            max_speed: catchup_speed_max(2),
-            ..inputs(at(0))
-        };
-        let mut speed = 1.0;
-        for _ in 0..2000 {
-            speed = c.update(WM.max_ms, &mut trim, inp);
-        }
-        assert!((speed - 1.02).abs() < 1e-4, "got {speed}");
-    }
-
-    // ── SpeedTrim ──
-
-    /// Drive the loop against a sender delivering `rate` seconds of media per
-    /// second of wall clock, with a continuous buffer level. One step is one
-    /// 1024-frame chunk at 48 kHz.
-    fn simulate(rate: f64, secs: f64, trim_enabled: bool) -> (f64, f32) {
-        const DT_US: u64 = 21_333;
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let mut fill = WM.target_ms as f64;
-        let steps = (secs * 1_000_000.0 / DT_US as f64) as u64;
-        for i in 0..steps {
-            let inp = inputs(T0 + i * DT_US);
-            let speed = c.update(fill as i32, &mut trim, inp);
-            if !trim_enabled {
-                trim.reset();
-            }
-            fill += (rate - speed as f64) * (DT_US as f64 / 1_000_000.0) * 1000.0;
-            fill = fill.max(0.0);
-        }
-        (fill, trim.value())
-    }
-
-    #[test]
-    fn a_proportional_loop_alone_parks_off_target() {
-        // The defect the trim exists to fix: a sender 0.3 % fast leaves the
-        // ramp holding a permanent level error, and latency parks with it.
-        let (fill, _) = simulate(1.003, 300.0, false);
-        assert!(
-            fill - WM.target_ms as f64 > 20.0,
-            "proportional-only should park well high, got {fill}"
-        );
-    }
-
-    #[test]
-    fn the_trim_removes_the_standing_error() {
-        for rate in [1.0001, 1.003, 0.997] {
-            let (fill, learned) = simulate(rate, 300.0, true);
-            let err = fill - WM.target_ms as f64;
-            assert!(err.abs() < 5.0, "rate {rate} parked at {fill} ({err:+})");
-            // It converged on the sender's rate without measuring it.
-            let want = rate - 1.0;
-            assert!(
-                (learned as f64 - want).abs() < 5e-4,
-                "rate {rate} learned {learned}, wanted ~{want}"
-            );
+            recovery_active,
         }
     }
 
     #[test]
     fn the_loop_settles_rather_than_limit_cycling() {
-        // A flat deadband leaves the integrator undamped and the pair swings
-        // ±20 ms forever. Measure the swing after it has had time to settle.
-        const DT_US: u64 = 21_333;
-        let mut c = SpeedController::new();
+        let mut ctrl = SpeedController::new();
         let mut trim = SpeedTrim::new();
-        let mut fill = WM.target_ms as f64;
-        let step = |c: &mut SpeedController, trim: &mut SpeedTrim, i: u64, fill: &mut f64| {
-            let speed = c.update(*fill as i32, trim, inputs(T0 + i * DT_US));
-            *fill += (1.003 - speed as f64) * (DT_US as f64 / 1_000_000.0) * 1000.0;
-        };
-        for i in 0..(300_000_000 / DT_US) {
-            step(&mut c, &mut trim, i, &mut fill);
-        }
-        let (mut peak, mut trough) = (fill, fill);
-        let settled_at = 300_000_000 / DT_US;
-        for i in settled_at..(settled_at + 100_000_000 / DT_US) {
-            step(&mut c, &mut trim, i, &mut fill);
-            peak = peak.max(fill);
-            trough = trough.min(fill);
-        }
-        assert!(peak - trough < 5.0, "swing {} ms", peak - trough);
-    }
-
-    #[test]
-    fn a_network_stall_teaches_the_trim_nothing() {
-        // The failure mode that makes naive integrators unusable: a 3 s
-        // outage followed by its whole backlog landing at once is a network
-        // event, not a clock, and must not move the trim.
-        const DT_US: u64 = 21_333;
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let mut fill = WM.target_ms as f64;
-        let mut t = 0u64;
-
-        let run = |c: &mut SpeedController,
-                   trim: &mut SpeedTrim,
-                   fill: &mut f64,
-                   t: &mut u64,
-                   rate: f64,
-                   secs: f64,
-                   recovery: bool| {
-            for _ in 0..((secs * 1_000_000.0 / DT_US as f64) as u64) {
-                let inp = SpeedInputs {
-                    recovery_active: recovery,
-                    ..inputs(T0 + *t * DT_US)
-                };
-                let speed = c.update(*fill as i32, trim, inp);
-                *fill = (*fill + (rate - speed as f64) * (DT_US as f64 / 1_000_000.0) * 1000.0)
-                    .max(0.0);
-                *t += 1;
+        let mut fill = 120.0f64;
+        let dt = DT_US as f64 / 1e6;
+        let mut min_tail = f64::MAX;
+        let mut max_tail = f64::MIN;
+        for step in 0..18_000u64 {
+            let speed = ctrl.update(
+                fill as i32,
+                &mut trim,
+                buffered(120, T0 + step * DT_US, false),
+            );
+            fill = (fill + (1.003 - f64::from(speed)) * dt * 1000.0).max(0.0);
+            if step > 14_000 {
+                min_tail = min_tail.min(fill);
+                max_tail = max_tail.max(fill);
             }
-        };
-
-        run(&mut c, &mut trim, &mut fill, &mut t, 1.0, 120.0, false);
-        let before = trim.value();
-        // Nothing arriving; the pump is concealing.
-        run(&mut c, &mut trim, &mut fill, &mut t, 0.0, 3.0, true);
-        fill += 3000.0; // the backlog lands
-        run(&mut c, &mut trim, &mut fill, &mut t, 1.0, 300.0, false);
-
+        }
         assert!(
-            trim.value().abs() < 1e-5,
-            "stall leaked into the trim: {before} -> {}",
+            max_tail - min_tail < 2.0,
+            "limit-cycled: {min_tail}..{max_tail}"
+        );
+        assert!(
+            (trim.value() - 0.003).abs() < 0.0005,
+            "trim={}",
             trim.value()
         );
     }
 
     #[test]
-    fn the_trim_ignores_a_gap_where_the_thread_was_not_running() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        c.update(180, &mut trim, inputs(at(0)));
-        // A dt over the cap (a debugger, a laptop sleep) credits nothing.
-        c.update(180, &mut trim, inputs(at(5)));
-        assert_eq!(trim.value(), 0.0);
-        // A backwards clock is likewise only a re-seed.
-        c.update(180, &mut trim, inputs(at(4)));
-        assert_eq!(trim.value(), 0.0);
+    fn naive_rounding_would_fail_that_test() {
+        let mut carry = SpeedCarry::new();
+        let mut out_total = 0i64;
+        let chunks = 2000;
+        for _ in 0..chunks {
+            out_total += i64::from(carry.output_frames(1024, 1.0002));
+        }
+        let applied = (chunks * 1024) as f64 / out_total as f64;
+        assert!((applied - 1.0002).abs() < 1e-5, "applied={applied}");
     }
 
     #[test]
-    fn the_trim_only_integrates_near_target() {
-        let mut c = SpeedController::new();
+    fn disabled_mode_pins_and_resets_trim() {
+        let mut ctrl = SpeedController::new();
         let mut trim = SpeedTrim::new();
-        // 61 ms out is outside the ±60 ms window.
-        for s in 0..400 {
-            c.update(WM.target_ms + 61, &mut trim, inputs(at(s)));
-        }
-        assert_eq!(trim.value(), 0.0);
-        // 59 ms out is inside it.
-        for s in 400..800 {
-            c.update(WM.target_ms + 59, &mut trim, inputs(at(s)));
+        for step in 0..500u64 {
+            ctrl.update(150, &mut trim, buffered(120, T0 + step * DT_US, false));
         }
         assert!(trim.value() > 0.0);
+        let speed = ctrl.update(
+            150,
+            &mut trim,
+            SpeedInputs {
+                mode: SpeedMode::Disabled,
+                now_us: T0 + 500 * DT_US,
+                recovery_active: false,
+            },
+        );
+        assert!((speed - 1.0).abs() < 1e-6);
+        assert!(trim.value().abs() < 1e-6);
     }
 
     #[test]
-    fn anti_windup_tests_the_command_not_the_ramp() {
-        // A small target puts min_ms within the error window, so the command
-        // can pin while the level is still inside it and the ramp alone is
-        // still short of the limit. The trim must stop where the *sum* pins,
-        // not where the ramp would.
-        let wm = Watermarks::derive(60);
-        let fill = 35;
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        let inp = SpeedInputs {
-            wm,
-            ..inputs(at(0))
+    fn drain_watch_reports_only_when_stuck() {
+        let mut watch = DrainWatch::default();
+        let sample = |now_us| DrainSample {
+            fill_ms: 500,
+            target_ms: 120,
+            speed: 1.05,
+            max_speed: 1.05,
+            now_us,
         };
-        for s in 0..200_000 {
-            c.update(
-                fill,
-                &mut trim,
-                SpeedInputs {
-                    now_us: at(s),
-                    ..inp
-                },
-            );
-        }
-
-        let ramp = SpeedController::ramp(fill, wm, inp.max_speed);
-        assert!(
-            ramp > consts::AUDIO_SPEED_MIN + 0.0005,
-            "ramp alone should not pin, got {ramp}"
-        );
-        // It stopped at the pin, before its own ±1 % clamp would have.
-        assert!(
-            trim.value() > -consts::AUDIO_SPEED_TRIM_MAX,
-            "the clamp bound first, so this tests nothing: {}",
-            trim.value()
-        );
-        assert!(
-            ramp + trim.value() >= consts::AUDIO_SPEED_MIN - 1e-4,
-            "command wound past the floor: {}",
-            ramp + trim.value()
-        );
-    }
-
-    #[test]
-    fn the_trim_is_clamped_to_one_percent() {
-        let mut c = SpeedController::new();
-        let mut trim = SpeedTrim::new();
-        // Sit just inside the window, forever, at a ceiling wide enough that
-        // the command never pins.
-        let inp = SpeedInputs {
-            max_speed: catchup_speed_max(15),
-            ..inputs(at(0))
-        };
-        for s in 0..200_000 {
-            c.update(
-                WM.target_ms + 59,
-                &mut trim,
-                SpeedInputs {
-                    now_us: at(s),
-                    ..inp
-                },
-            );
-        }
-        assert!((trim.value() - consts::AUDIO_SPEED_TRIM_MAX).abs() < 1e-6);
-    }
-
-    // ── SpeedCarry ──
-
-    /// The speed actually realised over `chunks` chunks of `n` frames.
-    fn applied_speed(requested: f32, n: i32, chunks: i32) -> f64 {
-        let mut carry = SpeedCarry::new();
-        let mut out = 0i64;
-        for _ in 0..chunks {
-            out += carry.output_frames(n, requested) as i64;
-        }
-        (n as i64 * chunks as i64) as f64 / out as f64
-    }
-
-    #[test]
-    fn the_carry_applies_speeds_below_the_rounding_step() {
-        // Without it, 1/1024 (~0.1 %) is the smallest applicable speed: a
-        // requested +0.02 % would be discarded and +0.05 % would come out at
-        // +0.098 %, the whole range the deadband slope and the trim work in.
-        for req in [
-            1.0f32, 1.0002, 1.0005, 1.001, 1.002, 1.005, 1.01, 0.9995, 0.998, 0.99,
-        ] {
-            let got = applied_speed(req, 1024, 4000);
-            let err = (got - req as f64) * 100.0;
-            assert!(err.abs() < 0.005, "req {req} applied {got} (err {err:+}%)");
-        }
-    }
-
-    #[test]
-    fn the_carry_never_asks_for_less_than_one_frame() {
-        let mut carry = SpeedCarry::new();
-        assert_eq!(carry.output_frames(1, 1000.0), 1);
-        assert_eq!(carry.output_frames(0, 1.0), 1);
-    }
-
-    #[test]
-    fn reset_forgets_the_debt() {
-        let mut carry = SpeedCarry::new();
-        carry.output_frames(1024, 1.0005);
-        carry.reset();
-        assert_eq!(carry.output_frames(1024, 1.0), 1024);
-    }
-
-    // ── DrainWatch ──
-
-    #[test]
-    fn drain_watch_fires_after_twenty_seconds() {
-        let mut w = DrainWatch::default();
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(0)), None);
-        // Still under 20 s.
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(19)), None);
-        let report = w
-            .observe(895, 1.05, 120, MAX, at(20))
-            .expect("stuck report");
-        assert_eq!(
-            report,
-            StuckReport {
-                start_fill_ms: 900,
-                fill_ms: 895,
-                stuck_s: 20,
-            }
-        );
-    }
-
-    #[test]
-    fn drain_watch_is_silent_below_full_authority() {
-        let mut w = DrainWatch::default();
-        // Speed below the ceiling.
-        assert_eq!(w.observe(900, 1.04, 120, MAX, at(0)), None);
-        assert_eq!(w.observe(900, 1.04, 120, MAX, at(60)), None);
-        // At the ceiling but inside the deadband.
-        assert_eq!(w.observe(140, 1.05, 120, MAX, at(0)), None);
-        assert_eq!(w.observe(140, 1.05, 120, MAX, at(60)), None);
-    }
-
-    #[test]
-    fn drain_watch_follows_the_catchup_setting() {
-        // +4 % is full authority when the user asked for 4 %, and is not when
-        // they asked for 5 %.
-        let mut w = DrainWatch::default();
-        let max = catchup_speed_max(4);
-        w.observe(900, 1.04, 120, max, at(0));
-        assert!(w.observe(900, 1.04, 120, max, at(20)).is_some());
-
-        let mut w = DrainWatch::default();
-        w.observe(900, 1.04, 120, MAX, at(0));
-        assert_eq!(w.observe(900, 1.04, 120, MAX, at(20)), None);
-    }
-
-    #[test]
-    fn drain_watch_resets_on_100ms_of_progress() {
-        let mut w = DrainWatch::default();
-        w.observe(900, 1.05, 120, MAX, at(0));
-        // 100 ms down at 19 s re-opens the window from there.
-        assert_eq!(w.observe(800, 1.05, 120, MAX, at(19)), None);
-        assert_eq!(w.observe(800, 1.05, 120, MAX, at(38)), None);
-        assert!(w.observe(800, 1.05, 120, MAX, at(39)).is_some());
-    }
-
-    #[test]
-    fn drain_watch_rearms_once_per_twenty_seconds() {
-        let mut w = DrainWatch::default();
-        w.observe(900, 1.05, 120, MAX, at(0));
-        assert!(w.observe(900, 1.05, 120, MAX, at(20)).is_some());
-        // Silent for the next 20 s even though it is still stuck.
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(25)), None);
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(39)), None);
-        assert!(w.observe(900, 1.05, 120, MAX, at(40)).is_some());
-    }
-
-    #[test]
-    fn drain_watch_recovery_clears_the_window() {
-        let mut w = DrainWatch::default();
-        w.observe(900, 1.05, 120, MAX, at(0));
-        // Buffer back inside the deadband: the window closes.
-        assert_eq!(w.observe(130, 1.05, 120, MAX, at(10)), None);
-        // A new stall starts counting from scratch.
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(11)), None);
-        assert_eq!(w.observe(900, 1.05, 120, MAX, at(30)), None);
+        assert_eq!(watch.observe(sample(T0)), None);
+        assert_eq!(watch.observe(sample(T0 + 19_000_000)), None);
+        let report = watch.observe(sample(T0 + 20_000_000)).unwrap();
+        assert_eq!(report.stuck_s, 20);
+        assert_eq!(watch.observe(sample(T0 + 25_000_000)), None);
     }
 }

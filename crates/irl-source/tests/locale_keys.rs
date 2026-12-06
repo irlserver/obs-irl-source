@@ -114,7 +114,12 @@ fn every_shipped_translation_is_checked() {
         .expect("data/locale is readable")
         .map(|entry| entry.expect("data/locale entry").file_name())
         .filter_map(|name| name.into_string().ok())
-        .filter(|name| name.ends_with(".ini") && name != DEFAULT.0)
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+                && name != DEFAULT.0
+        })
         .filter(|name| !TRANSLATIONS.iter().any(|(file, _)| file == name))
         .collect();
     unchecked.sort();

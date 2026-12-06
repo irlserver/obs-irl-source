@@ -5,6 +5,12 @@
 //! muxed by FFmpeg onto the same PIDs, as two phones running the same app
 //! send them.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "integration test harness"
+)]
+
 mod common;
 
 use std::ffi::CString;

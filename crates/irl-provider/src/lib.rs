@@ -1,39 +1,72 @@
-//! The plugin side of `docs/provider-protocol.md`.
-//!
-//! A provider is a base URL. This crate discovers it, signs the user in over
-//! OAuth 2.0 with a loopback redirect, keeps the refresh token and the last
-//! ingest list in a per-provider state file, and resolves one ingest id to a
-//! pull URL on request. It knows nothing about libobs: the plugin hands it a
-//! state directory, a logger and a "wake the dialogs" callback through
-//! [`init`], and everything else is plain Rust over blocking HTTP.
-//!
-//! Two invariants shape the API:
-//!
-//! - Nothing here is on the streaming path. The receiver reads the `url`
-//!   setting and only that, so a provider that is down, a session that
-//!   expired or a plugin that was never signed in cannot stop a stream.
-//! - No pull URL is ever written to disk. The list carries names and ids; a
-//!   URL exists only between [`resolve`] returning and the caller writing it
-//!   into the OBS setting.
-//!
-//! The pure parts (`catalog`, `discovery`, `oauth`, `loopback`, `store`,
-//! `version`) are public so `tests/` can drive them without a network.
+//! Provider protocol client: discovery, OAuth 2.0 + PKCE over loopback,
+//! atomic token storage, and key-free ingest resolution.
 
 #![forbid(unsafe_code)]
 
-pub mod api;
-mod browser;
-pub mod catalog;
-pub mod discovery;
-mod hooks;
-pub mod loopback;
-pub mod oauth;
-mod registry;
-pub mod store;
-pub mod version;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-pub use api::Ingest;
+mod catalog;
+mod oauth;
+mod protocol;
+mod registry;
+mod store;
+
 pub use catalog::{Catalog, CatalogEntry, CatalogError};
-pub use discovery::normalize_base_url;
-pub use hooks::{Hooks, Level, init};
-pub use registry::{ProviderView, ResolveError, provider_for, refresh, resolve, sign_in, sign_out};
+pub use protocol::{ApiError, Ingest, normalize_base_url};
+pub use registry::{ProviderView, provider_for, refresh, resolve, sign_in, sign_out};
+
+/// Log severity forwarded to the plugin logger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+}
+
+/// Plugin-supplied state directory, version, logger, and dialog wakeup.
+#[derive(Clone, Debug)]
+pub struct Hooks {
+    pub state_dir: Option<PathBuf>,
+    pub plugin_version: &'static str,
+    pub log: fn(Level, &str),
+    pub wake_dialogs: fn(),
+}
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+fn noop_log(_: Level, _: &str) {}
+fn noop_wake() {}
+
+static UNINITIALISED: Hooks = Hooks {
+    state_dir: None,
+    plugin_version: "0.0.0",
+    log: noop_log,
+    wake_dialogs: noop_wake,
+};
+
+/// Install hooks once; subsequent calls are ignored.
+pub fn init(hooks: Hooks) {
+    let _ = HOOKS.set(hooks);
+}
+
+pub(crate) fn hooks() -> &'static Hooks {
+    HOOKS.get().unwrap_or(&UNINITIALISED)
+}
+
+pub(crate) fn user_agent() -> String {
+    format!("obs-irl-source/{}", hooks().plugin_version)
+}
+
+macro_rules! log_info {
+    ($($arg:tt)*) => {
+        ($crate::hooks().log)($crate::Level::Info, &format!($($arg)*))
+    };
+}
+
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        ($crate::hooks().log)($crate::Level::Warning, &format!($($arg)*))
+    };
+}
+
+pub(crate) use {log_info, log_warn};

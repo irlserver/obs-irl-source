@@ -3,24 +3,11 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use crate::non_null;
 use crate::panic::guard;
 use crate::source::SourceHandle;
 
-/// The subset of `enum obs_bounds_type` the plugin sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundsType {
-    ScaleInner,
-}
-
-impl BoundsType {
-    fn to_sys(self) -> obs_sys::obs_bounds_type {
-        match self {
-            Self::ScaleInner => obs_sys::obs_bounds_type::OBS_BOUNDS_SCALE_INNER,
-        }
-    }
-}
-
-/// `struct obs_transform_info` in Rust terms.
+/// `struct obs_transform_info` for Fit-to-Screen (`OBS_BOUNDS_SCALE_INNER`).
 #[derive(Debug, Clone, Copy)]
 pub struct TransformInfo {
     pub pos: (f32, f32),
@@ -28,7 +15,6 @@ pub struct TransformInfo {
     pub scale: (f32, f32),
     /// `sys::OBS_ALIGN_*` bits.
     pub alignment: u32,
-    pub bounds_type: BoundsType,
     pub bounds_alignment: u32,
     pub bounds: (f32, f32),
     pub crop_to_bounds: bool,
@@ -47,7 +33,7 @@ impl TransformInfo {
                 y: self.scale.1,
             },
             alignment: self.alignment,
-            bounds_type: self.bounds_type.to_sys(),
+            bounds_type: obs_sys::obs_bounds_type::OBS_BOUNDS_SCALE_INNER,
             bounds_alignment: self.bounds_alignment,
             bounds: obs_sys::vec2 {
                 x: self.bounds.0,
@@ -150,7 +136,7 @@ impl SceneItem {
     pub fn source(&self) -> SourceHandle {
         // SAFETY: live item; the source it references outlives the item.
         let ptr = unsafe { obs_sys::obs_sceneitem_get_source(self.0.as_ptr()) };
-        let ptr = NonNull::new(ptr).expect("obs_sceneitem_get_source returned NULL");
+        let ptr = non_null(ptr, "obs_sceneitem_get_source");
         // SAFETY: borrowed, non-owning; valid while the item is.
         unsafe { SourceHandle::from_raw(ptr) }
     }
@@ -173,7 +159,7 @@ impl SceneItem {
         // so give it 64 bytes of readable padding behind ours.
         let slack = obs_sys::obs_transform_info_slack {
             info: info.to_sys(),
-            _slack: [0u8; 64],
+            slack: [0u8; 64],
         };
         // SAFETY: live item; libobs reads the transform during the call.
         unsafe { obs_sys::obs_sceneitem_set_info2(self.0.as_ptr(), &raw const slack.info) };

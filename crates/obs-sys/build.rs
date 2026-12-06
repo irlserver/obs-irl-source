@@ -36,11 +36,11 @@ mod layout_test {
         "obs_text_type",
         "obs_combo_type",
         "obs_combo_format",
+        "obs_task_type",
         "gs_color_space",
         "video_format",
         "video_colorspace",
         "video_range_type",
-        "video_trc",
         "speaker_layout",
         "audio_format",
     ];

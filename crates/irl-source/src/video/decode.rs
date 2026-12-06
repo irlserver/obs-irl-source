@@ -1,20 +1,15 @@
-//! Video decode, on the video thread.
-//!
-//! The stream's latency is held as compressed packets and decoded only as the
-//! frames come due. The receiver cannot be the one to decode: it spends a
-//! network stall blocked in `av_read_frame`, which is exactly when video most
-//! needs to keep draining what it already has.
+//! Video packet decode on the video thread.
 
 use std::sync::atomic::Ordering::Relaxed;
 
 use irl_core::{consts, timing};
 
 use crate::shared::{Shared, VideoDecoder};
-use crate::video::intake::{self, DecodeState};
+use crate::video::intake::{self, DecodeState, PktGate};
 
-fn note_decode_error(shared: &Shared, state: &mut DecodeState, stage: &str) {
+fn note_decode_error(state: &mut DecodeState, stage: &str) {
     state.decode_errors += 1;
-    shared.video_flags.corrupted.store(true, Relaxed);
+    state.mark_decoder_corrupted();
     if state.decode_errors < consts::DECODER_ERROR_BURST {
         return;
     }
@@ -32,37 +27,35 @@ fn note_decode_error(shared: &Shared, state: &mut DecodeState, stage: &str) {
     state.decode_errors = 0;
 }
 
-/// Whether the packet-level keyframe gate lets this packet through.
-///
-/// Feeding a decoder mid-GOP produces reference-miss error spam and decoder
-/// churn for no picture, so on join the decoder is not fed at all until a key
-/// packet arrives — with a timeout, because some senders never mark them.
 fn gate_open(shared: &Shared, state: &mut DecodeState, is_key: bool) -> bool {
     if !shared.hot.wait_for_keyframe.load(Relaxed)
         || shared.video_flags.first_keyframe.load(Relaxed)
-        || state.pkt_gate_open
+        || state.pkt_gate == PktGate::Open
     {
         return true;
     }
     if is_key {
-        state.pkt_gate_open = true;
+        state.pkt_gate = PktGate::Open;
         return true;
     }
     let now_us = ffmpeg::gettime_us() as u64;
-    if state.pkt_gate_start_us == 0 {
-        state.pkt_gate_start_us = now_us;
-    }
-    if now_us - state.pkt_gate_start_us < consts::VIDEO_PKT_GATE_TIMEOUT_US {
+    let since = match state.pkt_gate {
+        PktGate::Waiting(Some(t)) => t,
+        PktGate::Waiting(None) => {
+            state.pkt_gate = PktGate::Waiting(Some(now_us));
+            now_us
+        }
+        PktGate::Open => return true,
+    };
+    if now_us.saturating_sub(since) < consts::VIDEO_PKT_GATE_TIMEOUT_US {
         return false;
     }
-    state.pkt_gate_open = true;
+    state.pkt_gate = PktGate::Open;
     true
 }
 
-/// Everything the decoder has ready, appended to `out`.
 fn drain(
-    decoder: &mut VideoDecoder,
-    scratch: &mut ffmpeg::Frame,
+    (decoder, scratch): (&mut VideoDecoder, &mut ffmpeg::Frame),
     shared: &Shared,
     state: &mut DecodeState,
     out: &mut Vec<ffmpeg::Frame>,
@@ -71,7 +64,7 @@ fn drain(
         match decoder.ctx.receive_frame(scratch) {
             Err(err) if err.is_eagain() || err.is_eof() => return,
             Err(_) => {
-                note_decode_error(shared, state, "receive");
+                note_decode_error(state, "receive");
                 return;
             }
             Ok(()) => {
@@ -91,10 +84,9 @@ fn drain(
     }
 }
 
-/// Decode one packet, returning every frame it produced that should be paced.
+/// Decode one packet, appending any frames that pass intake to `out`.
 pub fn decode_packet(
-    decoder: &mut VideoDecoder,
-    scratch: &mut ffmpeg::Frame,
+    (decoder, scratch): (&mut VideoDecoder, &mut ffmpeg::Frame),
     shared: &Shared,
     state: &mut DecodeState,
     packet: &ffmpeg::Packet,
@@ -105,27 +97,18 @@ pub fn decode_packet(
     }
 
     let mut result = decoder.ctx.send_packet(packet);
-    if result.as_ref().is_err_and(ffmpeg::Error::is_eagain) {
-        // The decoder has output waiting and, on fixed-pool hardware decoders,
-        // no free surface until we take it. FFmpeg's contract is to read the
-        // output and resend the same packet; dropping a reference frame costs
-        // artifacts until the next keyframe.
-        //
-        // One retry, not a loop: a single drain frees every surface the
-        // decoder was waiting on, and a decoder that returned EAGAIN without
-        // producing anything would otherwise spin here.
+    if result.as_ref().is_err_and(|e| e.is_eagain()) {
         shared.lifetime.video_pkt_eagain.fetch_add(1, Relaxed);
-        drain(decoder, scratch, shared, state, out);
+        drain((decoder, scratch), shared, state, out);
         result = decoder.ctx.send_packet(packet);
-        if result.as_ref().is_err_and(ffmpeg::Error::is_eagain) {
+        if result.as_ref().is_err_and(|e| e.is_eagain()) {
             shared.lifetime.video_pkt_dropped.fetch_add(1, Relaxed);
         }
     }
 
-    match &result {
-        Err(err) if !err.is_eagain() && !err.is_eof() => note_decode_error(shared, state, "send"),
-        _ => state.decode_errors = 0,
+    match result {
+        Err(err) if !err.is_eagain() && !err.is_eof() => note_decode_error(state, "send"),
+        Ok(()) | Err(_) => state.decode_errors = 0,
     }
-
-    drain(decoder, scratch, shared, state, out);
+    drain((decoder, scratch), shared, state, out);
 }

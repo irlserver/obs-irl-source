@@ -36,11 +36,11 @@ impl ProcHandler<'_> {
     pub fn add(
         &self,
         decl: &CStr,
-        callback: Box<dyn Fn(&mut CallData) + Send + Sync>,
+        callback: impl Fn(&mut CallData) + Send + Sync + 'static,
     ) -> ProcCallback {
         // Two boxes: the outer one gives the trait object a thin pointer that
         // can round-trip through `void *`.
-        let boxed: Box<BoxedProc> = Box::new(callback);
+        let boxed: Box<BoxedProc> = Box::new(Box::new(callback));
         let data = Box::into_raw(boxed).cast::<c_void>();
 
         // SAFETY: `data` is a live `Box<BoxedProc>` for as long as the
@@ -120,7 +120,7 @@ impl CallData {
     /// `ptr` must be a live `calldata_t` for the returned borrow.
     pub(crate) unsafe fn from_raw_mut<'a>(ptr: *mut obs_sys::calldata_t) -> &'a mut Self {
         // CallData is #[repr(transparent)]-equivalent over calldata_t.
-        unsafe { &mut *(ptr as *mut Self) }
+        unsafe { &mut *ptr.cast::<Self>() }
     }
 
     /// The shared body of every typed setter: `calldata_set_data(name, &v, n)`.
@@ -162,7 +162,7 @@ impl CallData {
         self.set_data(name, bytes.as_ptr().cast(), bytes.len());
     }
 
-    pub fn set_ptr(&mut self, name: &CStr, value: *mut c_void) {
+    pub(crate) fn set_ptr(&mut self, name: &CStr, value: *mut c_void) {
         let v: *mut c_void = value;
         self.set_data(name, (&raw const v).cast(), size_of::<*mut c_void>());
     }
@@ -185,29 +185,14 @@ impl CallData {
             .then_some(v)
     }
 
-    /// `calldata_get_string` (borrowed from the calldata's own stack).
-    pub fn get_str(&self, name: &CStr) -> Option<&str> {
-        let mut raw: *const core::ffi::c_char = core::ptr::null();
-        // SAFETY: valid calldata and name; libobs writes one pointer into
-        // `raw`, aimed at bytes inside the calldata's own stack.
-        let found =
-            unsafe { obs_sys::calldata_get_string(&raw const self.0, name.as_ptr(), &raw mut raw) };
-        if !found || raw.is_null() {
-            return None;
-        }
-        // SAFETY: the string lives in the calldata's stack allocation, which
-        // outlives the returned borrow of `self`.
-        unsafe { CStr::from_ptr(raw) }.to_str().ok()
-    }
-
-    pub fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
+    pub(crate) fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
         let mut v: *mut c_void = core::ptr::null_mut();
         self.get_data(name, (&raw mut v).cast(), size_of::<*mut c_void>())
             .then_some(v)
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut obs_sys::calldata_t {
-        &mut self.0
+        &raw mut self.0
     }
 }
 

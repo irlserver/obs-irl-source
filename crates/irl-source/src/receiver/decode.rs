@@ -1,5 +1,4 @@
-//! Packet routing: audio packets into the audio decoder, video packets onto
-//! the video channel.
+//! Packet routing: audio packets into the audio decoder, video packets onto `VideoChannel`.
 
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -7,18 +6,14 @@ use ffmpeg::{CodecContext, Frame, Rational};
 use irl_core::{consts, timing};
 
 use crate::audio;
-use crate::receiver::audio_in::AudioIntake;
+use crate::receiver::audio_in::{AudioFrameMeta, AudioIntake};
 use crate::receiver::{Receiver, ReceiverFlags};
 use crate::shared::{Shared, TimedPacket};
 
-/// Count one audio decode error. At a burst, log it (rate limited) and flush
-/// the decoder unless a flush is cooling down; returns when it flushed.
 fn audio_error_burst(
     dec: &mut CodecContext,
     flags: &mut ReceiverFlags,
-    stage: &str,
-    flushing: &str,
-    cooling: &str,
+    (stage, flushing, cooling): (&str, &str, &str),
 ) -> Option<u64> {
     flags.audio_decode_errors += 1;
     if flags.audio_decode_errors < consts::DECODER_ERROR_BURST {
@@ -49,14 +44,12 @@ fn audio_error_burst(
     Some(now_us)
 }
 
-/// Drain everything the audio decoder has ready.
 fn drain_audio_frames(
     dec: &mut CodecContext,
     frame: &mut Frame,
     shared: &Shared,
     flags: &mut ReceiverFlags,
-    audio_in: &mut AudioIntake,
-    audio_tb: Rational,
+    (audio_in, audio_tb): (&mut AudioIntake, Rational),
 ) {
     loop {
         match dec.receive_frame(frame) {
@@ -65,9 +58,11 @@ fn drain_audio_frames(
                 if let Some(now_us) = audio_error_burst(
                     dec,
                     flags,
-                    " receive",
-                    ", resetting audio state",
-                    ", reset cooldown active",
+                    (
+                        " receive",
+                        ", resetting audio state",
+                        ", reset cooldown active",
+                    ),
                 ) {
                     {
                         let mut state = shared.audio_state();
@@ -87,75 +82,76 @@ fn drain_audio_frames(
             }
             Ok(()) => {
                 flags.audio_decode_errors = 0;
-                audio_in.handle_frame(shared, flags, frame, audio_tb, obs::time::gettime_ns());
+                let meta = AudioFrameMeta {
+                    tb: audio_tb,
+                    received_ns: obs::time::gettime_ns(),
+                };
+                audio_in.handle_frame(shared, flags, frame, meta);
                 frame.unref();
             }
         }
     }
 }
 
-/// The video decoder is never flushed on a corruption burst, unlike the audio
-/// one. `avcodec_flush_buffers` empties the reference picture buffer, and
-/// neither the H.264 nor the HEVC decoder produces a real picture again until
-/// the next IDR/CRA (h264dec paints gray until a recovery point; the HEVC
-/// decoder synthesizes each missing reference as flat mid-gray). A flush
-/// would turn a few damaged frames into one to two seconds of gray. The next
-/// intact packet decodes fine without a reset, and the reference chain heals
-/// at the next keyframe either way.
 impl Receiver {
     pub(super) fn handle_audio_packet(&mut self) {
-        let audio_tb = self.audio_tb;
         let Self {
             shared,
-            audio_dec,
+            session,
             frame,
             flags,
             audio_in,
             pkt,
             ..
         } = self;
-        let Some(dec) = audio_dec.as_mut() else {
+        let Some(audio) = session.as_mut().and_then(|s| s.audio.as_mut()) else {
             return;
         };
+        let dec = &mut audio.dec;
+        let audio_tb = audio.tb;
 
         let mut result = dec.send_packet(pkt);
-        if result.as_ref().is_err_and(ffmpeg::Error::is_eagain) {
-            // The decoder did not take the packet. FFmpeg's contract is to
-            // read output and resend the same packet; returning here would
-            // silently discard it.
+        if result.as_ref().is_err_and(|e| e.is_eagain()) {
             shared.lifetime.audio_pkt_eagain.fetch_add(1, Relaxed);
-            drain_audio_frames(dec, frame, shared, flags, audio_in, audio_tb);
+            drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb));
             result = dec.send_packet(pkt);
-            if result.as_ref().is_err_and(ffmpeg::Error::is_eagain) {
+            if result.as_ref().is_err_and(|e| e.is_eagain()) {
                 shared.lifetime.audio_pkt_dropped.fetch_add(1, Relaxed);
             }
         }
 
-        match &result {
+        match result {
             Err(err) if !err.is_eagain() && !err.is_eof() => {
-                audio_error_burst(dec, flags, "", ", flushing", ", suppressing repeated flush");
+                audio_error_burst(
+                    dec,
+                    flags,
+                    ("", ", flushing", ", suppressing repeated flush"),
+                );
             }
-            _ => flags.audio_decode_errors = 0,
+            Ok(()) | Err(_) => flags.audio_decode_errors = 0,
         }
 
-        drain_audio_frames(dec, frame, shared, flags, audio_in, audio_tb);
+        drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb));
     }
 
-    /// The video half of the read loop: hand the packet to the video thread.
-    ///
-    /// Nothing is decoded here; see [`crate::shared::VideoChannel`] for why.
     pub(super) fn push_video_packet(&mut self) {
-        // Only used to bound the queue by media duration; output timing comes
-        // from the decoded frame's own PTS, after repair.
+        let Some(video_tb) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.video.as_ref())
+            .map(|v| v.tb)
+        else {
+            return;
+        };
         let pts_ns = self.pkt.pts_or_dts().map_or(0, |pts| {
-            ffmpeg::rescale_q(pts, self.video_tb, ffmpeg::NS_TIME_BASE)
+            ffmpeg::rescale_q(pts, video_tb, ffmpeg::NS_TIME_BASE)
         });
         let bytes = self.pkt.size().max(0) as usize;
         let received_ns = obs::time::gettime_ns();
         let dts_ns = self
             .pkt
             .dts_or_pts()
-            .map(|dts| ffmpeg::rescale_q(dts, self.video_tb, ffmpeg::NS_TIME_BASE));
+            .map(|dts| ffmpeg::rescale_q(dts, video_tb, ffmpeg::NS_TIME_BASE));
         note_video_arrival(&self.shared, received_ns, pts_ns, dts_ns);
 
         match self.pkt.new_ref() {
@@ -176,10 +172,7 @@ impl Receiver {
     }
 }
 
-/// What the receiver reads off a video packet as it arrives, before queueing
-/// it: its PTS for the skew stat, and its decode timestamp for the audio
-/// hold, which reads the sender's skew against the newest audio decoded
-/// before it, in mux order.
+/// Record arriving video packet PTS for stats and DTS for the audio hold.
 pub fn note_video_arrival(shared: &Shared, received_ns: u64, pts_ns: i64, dts_ns: Option<i64>) {
     shared.conn.video_arrival_pts_ns.store(pts_ns, Relaxed);
     if let Some(dts_ns) = dts_ns {

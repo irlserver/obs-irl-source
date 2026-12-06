@@ -1,10 +1,4 @@
-//! Receiver thread.
-//!
-//! The receiver thread owns demux and the audio decoder. Decoded audio goes
-//! to [`audio_in::AudioIntake`], a plain struct the receiver holds and calls;
-//! video packets go onto the video channel undecoded. State that both the
-//! packet path and the audio intake touch lives in [`ReceiverFlags`] and is
-//! passed as `&mut`.
+//! Receiver thread: demux, audio decode, and video packet forwarding.
 
 pub mod audio_in;
 pub mod decode;
@@ -14,107 +8,133 @@ pub mod stream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use ffmpeg::{AVCodecID, CodecContext, FormatContext, Frame, HwDeviceContext, Packet, Rational};
 use irl_core::consts;
 
 use crate::receiver::audio_in::AudioIntake;
 use crate::shared::Shared;
 
-/// Receiver-thread state shared between the packet path (`decode.rs`) and
-/// the audio intake. Every field is receiver-thread-only.
+/// Receiver-thread state shared between `decode.rs` and `audio_in.rs`.
 #[derive(Debug, Default)]
 pub struct ReceiverFlags {
-    /// Which streams the current connection carries; set at open, cleared at
-    /// close.
-    pub has_audio_stream: bool,
     pub has_video_stream: bool,
-    /// Consecutive audio decode errors (the audio decoder flushes after a
-    /// burst).
     pub audio_decode_errors: i32,
-    /// Throttles (FFmpeg µs domain).
     pub audio_last_decoder_flush_time_us: u64,
     pub audio_last_decoder_warning_time_us: u64,
 }
 
 impl ReceiverFlags {
-    /// Put every field back to the fresh-connection state.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    pub fn clear_audio_errors(&mut self) {
+        self.audio_decode_errors = 0;
+        self.audio_last_decoder_flush_time_us = 0;
+        self.audio_last_decoder_warning_time_us = 0;
+    }
 }
 
-/// Everything the receiver thread owns for one run: the FFmpeg objects, the
-/// per-connection flags, the two frame intakes, and the reusable packet and
-/// frame.
-///
-/// The stream properties the decode path needs (`audio_tb`, `video_tb`, and
-/// the codec each decoder was opened for) are cached here at open time on
-/// purpose: a [`ffmpeg::StreamRef`] borrows the [`ffmpeg::FormatContext`]
-/// immutably while `read_frame` needs it mutably, so nothing may hold a
-/// `StreamRef` across the read loop.
+/// Which streams the previous session carried, so reconnects can fast-probe.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PrevStreams {
+    #[default]
+    Unknown,
+    VideoOnly,
+    AudioOnly,
+    AudioVideo,
+}
+
+impl PrevStreams {
+    fn from_session(session: &ActiveSession) -> Self {
+        match (session.video.is_some(), session.audio.is_some()) {
+            (true, true) => Self::AudioVideo,
+            (true, false) => Self::VideoOnly,
+            (false, true) => Self::AudioOnly,
+            (false, false) => Self::Unknown,
+        }
+    }
+
+    fn expects_video(self) -> bool {
+        matches!(self, Self::VideoOnly | Self::AudioVideo)
+    }
+
+    fn expects_audio(self) -> bool {
+        matches!(self, Self::AudioOnly | Self::AudioVideo)
+    }
+}
+
+pub(super) struct AudioStream {
+    pub index: i32,
+    pub codec_id: AVCodecID,
+    pub tb: Rational,
+    pub dec: CodecContext,
+}
+
+pub(super) struct VideoStream {
+    pub index: i32,
+    pub codec_id: AVCodecID,
+    pub tb: Rational,
+}
+
+/// Live demuxer + decoders for one open connection; dropping closes everything.
+pub(super) struct ActiveSession {
+    pub fmt: FormatContext,
+    pub audio: Option<AudioStream>,
+    pub video: Option<VideoStream>,
+    pub _hw_device: Option<HwDeviceContext>,
+    pub eagain_since_us: Option<u64>,
+    pub last_stats_ns: u64,
+}
+
+impl ActiveSession {
+    fn retry_eagain(&mut self, now_us: u64) -> bool {
+        let since = *self.eagain_since_us.get_or_insert(now_us);
+        now_us.saturating_sub(since) < consts::IO_STALL_TIMEOUT_US
+    }
+
+    fn codec_for_stream(&self, index: i32) -> Option<AVCodecID> {
+        if let Some(v) = &self.video
+            && v.index == index
+        {
+            return Some(v.codec_id);
+        }
+        if let Some(a) = &self.audio
+            && a.index == index
+        {
+            return Some(a.codec_id);
+        }
+        None
+    }
+}
+
+/// Everything the receiver thread owns for one run.
 pub struct Receiver {
     shared: Arc<Shared>,
-    fmt: Option<ffmpeg::FormatContext>,
-    audio_dec: Option<ffmpeg::CodecContext>,
-    /// Created with the connection and released with it: a device kept across
-    /// reconnects makes the probe loop skip and attach a stale device, so a
-    /// reconnect would behave differently from a fresh connect.
-    hw_device: Option<ffmpeg::HwDeviceContext>,
-    audio_stream_idx: i32,
-    video_stream_idx: i32,
-    audio_tb: ffmpeg::Rational,
-    video_tb: ffmpeg::Rational,
-    /// The codec each decoder was opened for, `AV_CODEC_ID_NONE` without one.
-    /// A stream that no longer matches has a new sender behind it.
-    audio_codec_id: ffmpeg::AVCodecID,
-    video_codec_id: ffmpeg::AVCodecID,
-    /// What the previous session on this thread carried, so a reconnect can
-    /// probe fast. Cleared at thread start, never by `close_ffmpeg`, so a
-    /// settings-forced restart always probes in full.
-    prev_had_video: bool,
-    prev_had_audio: bool,
-    /// Start of the current unbroken run of EAGAIN reads (FFmpeg µs), or 0.
-    eagain_since_us: u64,
-    using_hw_decode: bool,
+    session: Option<ActiveSession>,
+    prev_streams: PrevStreams,
     flags: ReceiverFlags,
     audio_in: AudioIntake,
-    last_stats_time: u64,
-    pkt: ffmpeg::Packet,
-    frame: ffmpeg::Frame,
+    pkt: Packet,
+    frame: Frame,
 }
 
 impl Receiver {
-    /// Allocate the packet and frame the read loop reuses. `None` when either
-    /// allocation fails.
-    fn new(shared: Arc<Shared>) -> Option<Self> {
-        let pkt = ffmpeg::Packet::new().ok()?;
-        let frame = ffmpeg::Frame::new().ok()?;
-        let audio_in = AudioIntake::default();
-        Some(Self {
+    fn new(shared: Arc<Shared>) -> Result<Self, Arc<Shared>> {
+        let (Ok(pkt), Ok(frame)) = (Packet::new(), Frame::new()) else {
+            return Err(shared);
+        };
+        Ok(Self {
             shared,
-            fmt: None,
-            audio_dec: None,
-            hw_device: None,
-            audio_stream_idx: -1,
-            video_stream_idx: -1,
-            audio_tb: ffmpeg::Rational::new(0, 1),
-            video_tb: ffmpeg::Rational::new(0, 1),
-            audio_codec_id: ffmpeg::AVCodecID::AV_CODEC_ID_NONE,
-            video_codec_id: ffmpeg::AVCodecID::AV_CODEC_ID_NONE,
-            prev_had_video: false,
-            prev_had_audio: false,
-            eagain_since_us: 0,
-            using_hw_decode: false,
+            session: None,
+            prev_streams: PrevStreams::Unknown,
             flags: ReceiverFlags::default(),
-            audio_in,
-            last_stats_time: 0,
+            audio_in: AudioIntake::default(),
             pkt,
             frame,
         })
     }
 
-    /// Current jitter-buffer fill. Takes the buffer mutex on its own, which
-    /// the lock contract allows (`audio_state` is only ever taken *above* it,
-    /// never below).
     fn audio_fill_ms(&self) -> i32 {
         self.shared
             .audio_buf()
@@ -122,39 +142,12 @@ impl Receiver {
             .map_or(0, irl_core::AudioBuffer::fill_ms)
     }
 
-    /// Handle `av_read_frame` returning EAGAIN. Returns true when the caller
-    /// should retry rather than treat it as a read error.
-    ///
-    /// EAGAIN is a non-blocking demuxer saying "nothing yet", not a failure.
-    /// Treating it as one would tear down a healthy connection (close the
-    /// input, reset PTS repair, fade out the buffered audio, clear the
-    /// source) for a normal empty poll.
-    ///
-    /// Bounded, because a retry re-arms the interrupt watch on every pass and
-    /// the watch only measures one `av_read_frame` call: unbounded, a demuxer
-    /// wedged in permanent EAGAIN would spin here forever, past the point where
-    /// the same wedge on a blocking read would have been aborted and
-    /// reconnected. Past that timeout it falls through to the error path.
-    fn retry_eagain(&mut self, now_us: u64) -> bool {
-        if self.eagain_since_us == 0 {
-            self.eagain_since_us = now_us;
-        }
-        now_us - self.eagain_since_us < consts::IO_STALL_TIMEOUT_US
-    }
-
-    /// The `av_read_frame` loop.
     fn run(&mut self) {
         crate::log::log_input_url("Receiver thread started for", &self.shared.cfg.url);
-
-        // A new thread means a new stream configuration (create, or a
-        // restart-forcing settings edit): nothing learned about the previous
-        // stream applies, so the first connect always probes in full.
-        self.prev_had_video = false;
-        self.prev_had_audio = false;
+        self.prev_streams = PrevStreams::Unknown;
 
         while self.shared.is_active() {
-            if self.fmt.is_none() {
-                self.eagain_since_us = 0;
+            if self.session.is_none() {
                 if !self.open_stream() {
                     if !self.wait_for_reconnect() {
                         break;
@@ -167,74 +160,88 @@ impl Receiver {
             if !self.apply_read_backpressure() {
                 break;
             }
-
-            let read = {
-                let Self { fmt, pkt, .. } = self;
-                let Some(fmt) = fmt.as_mut() else { continue };
-                // `read_frame` arms the interrupt watch.
-                fmt.read_frame(pkt)
-            };
-            match &read {
-                Err(err) if err.is_eagain() => {
-                    if self.retry_eagain(ffmpeg::gettime_us() as u64) {
-                        self.pkt.unref();
-                        ffmpeg::usleep(1000);
-                        continue;
-                    }
-                }
-                _ => self.eagain_since_us = 0,
-            }
-            if let Err(err) = read {
-                self.handle_stream_read_error(err);
+            if !self.read_and_dispatch() {
                 continue;
             }
-
-            let index = self.pkt.stream_index();
-            if self.ended_by_codec_change(index) {
-                self.pkt.unref();
-                continue;
-            }
-            if index == self.audio_stream_idx && self.audio_dec.is_some() {
-                self.handle_audio_packet();
-            } else if index == self.video_stream_idx {
-                self.push_video_packet();
-            }
-
-            self.pkt.unref();
             self.log_receiver_stats();
         }
 
         self.close_ffmpeg();
-        // The run is over: free the queued packets rather than leave them
-        // behind on the shared state.
         self.shared.video.drain();
     }
 
-    /// Backlog backpressure: above the fill ceiling, stop reading so the
-    /// transport holds the excess and playback bleeds it off via speed.
-    /// Bounded by buffer capacity so a burst between checks can never force
-    /// the ring buffer to drop audible data.
-    ///
-    /// Returns false when the run was stopped while waiting.
-    fn apply_read_backpressure(&mut self) -> bool {
-        if !self.flags.has_audio_stream || self.shared.cfg.low_latency_audio {
-            return true;
+    /// Read one packet from the active session and dispatch it.
+    fn read_and_dispatch(&mut self) -> bool {
+        let read = {
+            let Some(session) = self.session.as_mut() else {
+                return false;
+            };
+            session.fmt.read_frame(&mut self.pkt)
+        };
+        match read {
+            Err(err) if err.is_eagain() => {
+                let retry = self
+                    .session
+                    .as_mut()
+                    .is_some_and(|s| s.retry_eagain(ffmpeg::gettime_us() as u64));
+                if retry {
+                    self.pkt.unref();
+                    ffmpeg::usleep(1000);
+                    return false;
+                }
+                self.handle_stream_read_error(err);
+                return false;
+            }
+            Err(err) => {
+                if let Some(s) = self.session.as_mut() {
+                    s.eagain_since_us = None;
+                }
+                self.handle_stream_read_error(err);
+                return false;
+            }
+            Ok(()) => {
+                if let Some(s) = self.session.as_mut() {
+                    s.eagain_since_us = None;
+                }
+            }
         }
 
+        let index = self.pkt.stream_index();
+        if self.ended_by_codec_change(index) {
+            self.pkt.unref();
+            return false;
+        }
+        let is_audio = self
+            .session
+            .as_ref()
+            .and_then(|s| s.audio.as_ref())
+            .is_some_and(|a| a.index == index);
+        let is_video = self
+            .session
+            .as_ref()
+            .and_then(|s| s.video.as_ref())
+            .is_some_and(|v| v.index == index);
+
+        if is_audio {
+            self.handle_audio_packet();
+        } else if is_video {
+            self.push_video_packet();
+        }
+        self.pkt.unref();
+        true
+    }
+
+    fn apply_read_backpressure(&mut self) -> bool {
+        if self.session.as_ref().is_none_or(|s| s.audio.is_none())
+            || self.shared.cfg.low_latency_audio
+        {
+            return true;
+        }
         let buffer_max_ms = self.shared.hot.watermarks().max_ms;
-        let mut pace_ms = buffer_max_ms.saturating_mul(3);
-        if pace_ms > consts::BLEED_PACE_FILL_MS {
-            pace_ms = consts::BLEED_PACE_FILL_MS;
-        }
-        // The flat cap above is an absolute latency guard, but it must never
-        // fall to where playback cannot prime: priming waits for target + the
-        // OBS output lead, and a ceiling below that stops the read loop before
-        // the buffer ever reaches it, so the source would sit silent forever.
-        // buffer_max is target + 200, so this floor clears the prime threshold
-        // by ~220ms at every target.
-        if pace_ms < buffer_max_ms + 100 {
-            pace_ms = buffer_max_ms + 100;
-        }
+        let pace_ms = buffer_max_ms
+            .saturating_mul(3)
+            .min(consts::BLEED_PACE_FILL_MS)
+            .max(buffer_max_ms + 100);
 
         let mut paced = false;
         while self.shared.is_active() && self.audio_fill_ms() > pace_ms {
@@ -248,14 +255,13 @@ impl Receiver {
     }
 }
 
-/// Receiver thread body. Opens the stream, runs the `av_read_frame` loop with
-/// backpressure, reconnects, and on exit leaves the shared state clean for the
-/// next run.
+/// Receiver thread entry point.
 pub fn receiver_thread(shared: Arc<Shared>) {
-    let Some(mut receiver) = Receiver::new(shared.clone()) else {
-        irl_error!("Failed to allocate packet/frame, receiver exiting");
-        shared.flags.thread_active.store(false, Relaxed);
-        return;
-    };
-    receiver.run();
+    match Receiver::new(shared) {
+        Ok(mut receiver) => receiver.run(),
+        Err(shared) => {
+            irl_error!("Failed to allocate packet/frame, receiver exiting");
+            shared.flags.thread_active.store(false, Relaxed);
+        }
+    }
 }

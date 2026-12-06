@@ -20,15 +20,14 @@ pub(crate) fn blog(level: Level, msg: &str) {
     // error path, drop it entirely. Replacing keeps the message readable and
     // keeps this function infallible, which matters because it is the last
     // thing a panic guard does.
-    let c = match CString::new(msg) {
-        Ok(c) => c,
-        Err(_) => {
-            let sanitized: String = msg
-                .chars()
-                .map(|ch| if ch == '\0' { '?' } else { ch })
-                .collect();
-            CString::new(sanitized).unwrap_or_else(|_| c"<unprintable log message>".into())
-        }
+    let c = if let Ok(c) = CString::new(msg) {
+        c
+    } else {
+        let sanitized: String = msg
+            .chars()
+            .map(|ch| if ch == '\0' { '?' } else { ch })
+            .collect();
+        CString::new(sanitized).unwrap_or_else(|_| c"<unprintable log message>".into())
     };
 
     // SAFETY: `blog` is variadic; the format string is a literal "%s" and the
