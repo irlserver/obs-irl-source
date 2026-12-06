@@ -26,9 +26,9 @@ jobs:
     # binary linked against 26.04's glibc 2.43 fails there with
     # "version `GLIBC_2.43' not found" (see #29). 22.04's glibc 2.35 runs on
     # every newer glibc, so one artifact covers system OBS and Flatpak.
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
 
       # clang/libclang is a build dependency now: ffmpeg-sys-next runs bindgen
       # over the bundled FFmpeg headers, and obs-sys does the same for its
@@ -157,7 +157,7 @@ jobs:
           path: target/release/libobs_irl_source.so
 
   windows-x64:
-    runs-on: windows-2025-vs2026
+    runs-on: blacksmith-4vcpu-windows-2025
     steps:
       - uses: actions/checkout@v6
 
@@ -324,7 +324,7 @@ jobs:
           path: dist/*.exe
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       # bindgen's libclang: the Xcode toolchain's, so it matches the SDK the
