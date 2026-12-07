@@ -7,11 +7,11 @@ use ffmpeg::{
     AVPixelFormat, Codec, CodecContext, CodecOptions, FormatContext, HwDeviceContext, MediaType,
     StreamRef,
 };
-use irl_core::{HwDecode, consts};
+use irl_core::{AvUs, HwDecode, ObsNs, consts};
 
 use crate::audio;
 use crate::receiver::{ActiveSession, AudioStream, PrevStreams, Receiver, VideoStream, probe};
-use crate::shared::{AudioFade, AudioState, ConnectionEnd, Shared, VideoDecoder};
+use crate::shared::{AudioState, ConnectionEnd, PumpReset, Shared, VideoDecoder};
 
 fn nvdec_get_format(codec: Codec, offered: &[AVPixelFormat]) -> AVPixelFormat {
     let picked = probe::pick_cuda_format(codec, offered);
@@ -127,7 +127,7 @@ pub fn fade_out_buffered_audio(
     shared: &Shared,
     state: &mut AudioState,
     sink: &dyn audio::AudioSink,
-    now_ns: impl FnOnce() -> u64,
+    now_ns: impl FnOnce() -> ObsNs,
 ) {
     let mut guard = shared.audio_buf();
     let Some(buf) = guard.as_mut() else { return };
@@ -166,7 +166,7 @@ pub fn fade_out_buffered_audio(
         frames,
         obs::SpeakerLayout::from_channels(channels as u32),
         rate,
-        timestamp,
+        timestamp.as_ns(),
     ));
 }
 
@@ -254,8 +254,8 @@ impl Receiver {
             audio,
             video,
             _hw_device: hw_device,
-            eagain_since_us: None,
-            last_stats_ns: 0,
+            eagain_since: None,
+            last_stats: ObsNs(0),
         })
     }
 
@@ -342,11 +342,12 @@ impl Receiver {
     pub(super) fn prepare_new_connection(&mut self) {
         self.shared.flags.reconnecting.store(false, Relaxed);
         self.shared.video_flags.first_keyframe.store(false, Relaxed);
-        self.shared.conn.video_ts_init.store(false, Relaxed);
+        self.shared.conn.request_fallback_reanchor();
+        self.shared.conn.video_playing.store(false, Relaxed);
         self.shared.conn.video_arrival_pts_ns.store(0, Relaxed);
 
         let mut state = self.shared.audio_state();
-        state.fade = AudioFade::StartRampIn;
+        state.request_pump_reset(PumpReset::Connection);
         state.startup_warmup_remaining_ms = consts::STARTUP_AUDIO_WARMUP_MS;
         audio::hold::reset_connection(&self.shared, &mut state);
     }
@@ -395,7 +396,9 @@ impl Receiver {
         shared.flags.reconnecting.store(true, Relaxed);
         {
             let mut state = shared.audio_state();
-            fade_out_buffered_audio(&shared, &mut state, &shared.source, obs::time::gettime_ns);
+            fade_out_buffered_audio(&shared, &mut state, &shared.source, || {
+                ObsNs(obs::time::gettime_ns())
+            });
         }
         self.close_ffmpeg();
         shared.video.end_connection(ConnectionEnd {
@@ -410,10 +413,10 @@ impl Receiver {
             audio::reset_stream_timing_state(&shared, &mut state);
             audio::mark_audio_recovery(
                 &mut state,
-                ffmpeg::gettime_us() as u64,
+                AvUs(ffmpeg::gettime_us() as u64),
                 consts::AUDIO_RESET_RECOVERY_HOLD_US,
             );
-            state.fade = AudioFade::StartRampIn;
+            state.request_pump_reset(PumpReset::Connection);
             shared.conn.video_corrupt_held.store(0, Relaxed);
         }
 
@@ -427,14 +430,14 @@ impl Receiver {
     }
 
     pub(super) fn log_receiver_stats(&mut self) {
-        let now = obs::time::gettime_ns();
+        let now = ObsNs(obs::time::gettime_ns());
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if now.saturating_sub(session.last_stats_ns) <= consts::STATS_LOG_INTERVAL_NS {
+        if now.saturating_sub(session.last_stats) <= consts::STATS_LOG_INTERVAL_NS {
             return;
         }
-        session.last_stats_ns = now;
+        session.last_stats = now;
         log_stats_line(&self.shared, self.audio_fill_ms());
     }
 }

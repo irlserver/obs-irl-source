@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 
 use crate::consts;
+use crate::timing::{ObsNs, PtsNs};
 
-// ── Shared sliding-window extreme & bounded wait gate ──
+// ── Shared sliding-window extreme, timed span & bounded wait gate ──
 
 #[derive(Debug, Clone, Copy)]
 enum Extreme {
@@ -17,7 +18,7 @@ enum Extreme {
 struct WindowExtreme {
     window_ns: u64,
     extreme: Extreme,
-    entries: VecDeque<(u64, i64)>,
+    entries: VecDeque<(ObsNs, i64)>,
 }
 
 impl WindowExtreme {
@@ -33,7 +34,7 @@ impl WindowExtreme {
         self.entries.clear();
     }
 
-    fn push(&mut self, now_ns: u64, value: i64) {
+    fn push(&mut self, now: ObsNs, value: i64) {
         while let Some(&(_, last)) = self.entries.back() {
             let beaten = match self.extreme {
                 Extreme::Lowest => last >= value,
@@ -44,8 +45,8 @@ impl WindowExtreme {
             }
             self.entries.pop_back();
         }
-        self.entries.push_back((now_ns, value));
-        let horizon = now_ns.saturating_sub(self.window_ns);
+        self.entries.push_back((now, value));
+        let horizon = now.sub_ns(self.window_ns);
         while self.entries.front().is_some_and(|&(at, _)| at < horizon) {
             self.entries.pop_front();
         }
@@ -56,14 +57,96 @@ impl WindowExtreme {
     }
 }
 
+/// Result of pushing one sample into a [`TimedSpan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanStatus {
+    /// A gap longer than `max_gap_ns` cleared the window on this sample.
+    ResetByGap,
+    /// Uninterrupted samples are accumulating (`< window_ns`).
+    Warming,
+    /// Uninterrupted samples span at least `window_ns`.
+    Ready,
+}
+
+/// Gap-resetting sliding window tracking extremes across `window_ns`.
+/// Shared by [`VideoDelay`] (relax window) and [`AudioBursts`] (burst spread).
+#[derive(Debug)]
+struct TimedSpan {
+    window_ns: u64,
+    max_gap_ns: u64,
+    span: Option<(ObsNs, ObsNs)>,
+    lowest: Option<WindowExtreme>,
+    highest: WindowExtreme,
+}
+
+impl TimedSpan {
+    fn highest_only(window_ns: u64, max_gap_ns: u64) -> Self {
+        Self {
+            window_ns,
+            max_gap_ns,
+            span: None,
+            lowest: None,
+            highest: WindowExtreme::new(window_ns, Extreme::Highest),
+        }
+    }
+
+    fn min_max(window_ns: u64, max_gap_ns: u64) -> Self {
+        Self {
+            window_ns,
+            max_gap_ns,
+            span: None,
+            lowest: Some(WindowExtreme::new(window_ns, Extreme::Lowest)),
+            highest: WindowExtreme::new(window_ns, Extreme::Highest),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.span = None;
+        if let Some(low) = &mut self.lowest {
+            low.clear();
+        }
+        self.highest.clear();
+    }
+
+    fn push(&mut self, now: ObsNs, value: i64) -> SpanStatus {
+        let reset_by_gap = self
+            .span
+            .is_some_and(|(_, last)| now.saturating_sub(last) > self.max_gap_ns);
+        if reset_by_gap {
+            self.clear();
+        }
+        let since = self.span.map_or(now, |(s, _)| s);
+        self.span = Some((since, now));
+        if let Some(low) = &mut self.lowest {
+            low.push(now, value);
+        }
+        self.highest.push(now, value);
+        if reset_by_gap {
+            SpanStatus::ResetByGap
+        } else if now.saturating_sub(since) >= self.window_ns {
+            SpanStatus::Ready
+        } else {
+            SpanStatus::Warming
+        }
+    }
+
+    fn high(&self) -> Option<i64> {
+        self.highest.value()
+    }
+
+    fn spread(&self) -> Option<i64> {
+        Some(self.highest.value()? - self.lowest.as_ref()?.value()?)
+    }
+}
+
 /// Bounded one-shot wait gate shared by audio-hold prime wait and video anchor wait.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WaitGate {
     /// Not started waiting yet.
     #[default]
     Idle,
-    /// Waiting since this OBS clock timestamp (ns).
-    Waiting(u64),
+    /// Waiting since this OBS clock timestamp.
+    Waiting(ObsNs),
     /// Finished (condition satisfied or timed out).
     Done,
 }
@@ -80,8 +163,8 @@ pub enum WaitStatus {
 }
 
 impl WaitGate {
-    /// Poll the gate at `now_ns` against `max_wait_ns`.
-    pub fn poll(&mut self, now_ns: u64, max_wait_ns: u64, condition_met: bool) -> WaitStatus {
+    /// Poll the gate at `now` against `max_wait_ns`.
+    pub fn poll(&mut self, now: ObsNs, max_wait_ns: u64, condition_met: bool) -> WaitStatus {
         if matches!(self, Self::Done) {
             return WaitStatus::Ready;
         }
@@ -89,15 +172,15 @@ impl WaitGate {
             *self = Self::Done;
             return WaitStatus::Ready;
         }
-        let since_ns = match *self {
+        let since = match *self {
             Self::Waiting(since) => since,
             Self::Idle => {
-                *self = Self::Waiting(now_ns);
-                now_ns
+                *self = Self::Waiting(now);
+                now
             }
             Self::Done => return WaitStatus::Ready,
         };
-        if now_ns.saturating_sub(since_ns) < max_wait_ns {
+        if now.saturating_sub(since) < max_wait_ns {
             WaitStatus::Wait
         } else {
             *self = Self::Done;
@@ -119,9 +202,9 @@ pub struct ArrivalFloor {
     lookback_ns: u64,
     tolerance_ns: i64,
     max_wait_ns: u64,
-    first_ns: Option<u64>,
+    first: Option<ObsNs>,
     floor_ns: i64,
-    history: VecDeque<(u64, i64)>,
+    history: VecDeque<(ObsNs, i64)>,
 }
 
 impl ArrivalFloor {
@@ -131,7 +214,7 @@ impl ArrivalFloor {
             lookback_ns,
             tolerance_ns: tolerance_ns as i64,
             max_wait_ns,
-            first_ns: None,
+            first: None,
             floor_ns: i64::MAX,
             history: VecDeque::new(),
         }
@@ -139,36 +222,36 @@ impl ArrivalFloor {
 
     /// Forget history (new connection / reset).
     pub fn reset(&mut self) {
-        self.first_ns = None;
+        self.first = None;
         self.floor_ns = i64::MAX;
         self.history.clear();
     }
 
-    /// Record a video packet arriving at `received_ns` with timestamp `pts_ns`.
-    pub fn note(&mut self, received_ns: u64, pts_ns: i64) {
-        self.first_ns.get_or_insert(received_ns);
-        self.floor_ns = self.floor_ns.min(received_ns as i64 - pts_ns);
-        self.history.push_back((received_ns, self.floor_ns));
-        let horizon = received_ns.saturating_sub(self.lookback_ns);
+    /// Record a video packet arriving at `received` with timestamp `pts`.
+    pub fn note(&mut self, received: ObsNs, pts: PtsNs) {
+        self.first.get_or_insert(received);
+        self.floor_ns = self.floor_ns.min(received.offset_from_pts(pts));
+        self.history.push_back((received, self.floor_ns));
+        let horizon = received.sub_ns(self.lookback_ns);
         while self.history.len() > 1 && self.history[1].0 <= horizon {
             self.history.pop_front();
         }
     }
 
     /// Whether video arriving now is live rather than catching up.
-    pub fn live(&self, now_ns: u64) -> bool {
-        let Some(first_ns) = self.first_ns else {
+    pub fn live(&self, now: ObsNs) -> bool {
+        let Some(first) = self.first else {
             return false;
         };
-        if now_ns.saturating_sub(first_ns) >= self.max_wait_ns {
+        if now.saturating_sub(first) >= self.max_wait_ns {
             return true;
         }
-        let (Some(&(oldest_ns, floor_then)), Some(&(newest_ns, _))) =
+        let (Some(&(oldest, floor_then)), Some(&(newest, _))) =
             (self.history.front(), self.history.back())
         else {
             return false;
         };
-        newest_ns.saturating_sub(oldest_ns) >= self.lookback_ns
+        newest.saturating_sub(oldest) >= self.lookback_ns
             && floor_then - self.floor_ns <= self.tolerance_ns
     }
 }
@@ -210,12 +293,12 @@ pub struct DelayRelax {
 /// Arrival metadata of one handed-over video frame for relax observation.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameArrival {
-    /// OBS clock at hand-over (ns).
-    pub now_ns: u64,
-    /// OBS clock when the compressed packet reached the video thread (ns).
-    pub received_ns: u64,
-    /// Decoded frame PTS (ns).
-    pub pts_ns: i64,
+    /// OBS clock at hand-over.
+    pub now: ObsNs,
+    /// OBS clock when the compressed packet reached the video thread.
+    pub received: ObsNs,
+    /// Decoded frame PTS.
+    pub pts: PtsNs,
     /// Active playout offset (ns).
     pub offset_ns: i64,
     /// OBS canvas tick interval (ns).
@@ -233,8 +316,8 @@ pub struct RampStep {
 
 #[derive(Debug, Clone, Copy)]
 struct LateWindow {
-    since_ns: u64,
-    last_ns: u64,
+    since: ObsNs,
+    last: ObsNs,
     frames: u32,
     worst_ns: i64,
 }
@@ -249,7 +332,7 @@ enum DelayFloor {
     Slewing {
         floor_ns: i64,
         to_ns: i64,
-        at_ns: u64,
+        at: ObsNs,
     },
 }
 
@@ -270,10 +353,8 @@ pub struct VideoDelay {
     window_ns: u64,
     min_frames: u32,
     late_window: Option<LateWindow>,
-    relax_window_ns: u64,
     relax_min_ns: u64,
-    needs: WindowExtreme,
-    needs_span: Option<(u64, u64)>,
+    needs: TimedSpan,
     live: ArrivalFloor,
 }
 
@@ -286,13 +367,11 @@ impl VideoDelay {
             window_ns,
             min_frames,
             late_window: None,
-            relax_window_ns: consts::VIDEO_DELAY_RELAX_WINDOW_MS * 1_000_000,
             relax_min_ns: consts::VIDEO_DELAY_RELAX_MIN_MS * 1_000_000,
-            needs: WindowExtreme::new(
+            needs: TimedSpan::highest_only(
                 consts::VIDEO_DELAY_RELAX_WINDOW_MS * 1_000_000,
-                Extreme::Highest,
+                window_ns,
             ),
-            needs_span: None,
             live: ArrivalFloor::default(),
         }
     }
@@ -306,9 +385,9 @@ impl VideoDelay {
         })
     }
 
-    /// Due time of a frame at `pts_ns` whose undelayed due time is `base_ns`.
-    pub fn due_ns(&self, pts_ns: i64, base_ns: u64) -> u64 {
-        base_ns.saturating_add(self.delay_ns(base_ns as i64 - pts_ns))
+    /// Due time of a frame at `pts` whose undelayed due time is `base`.
+    pub fn due_ns(&self, pts: PtsNs, base: ObsNs) -> ObsNs {
+        base.add_ns(self.delay_ns(base.offset_from_pts(pts)))
     }
 
     /// Whether the delay at `offset_ns` sits at its ceiling.
@@ -325,26 +404,26 @@ impl VideoDelay {
     }
 
     /// Record a video packet arrival for the liveness check.
-    pub fn note_packet(&mut self, received_ns: u64, pts_ns: i64) {
-        self.live.note(received_ns, pts_ns);
+    pub fn note_packet(&mut self, received: ObsNs, pts: PtsNs) {
+        self.live.note(received, pts);
     }
 
     /// Whether video arriving now is live.
-    pub fn live(&self, now_ns: u64) -> bool {
-        self.live.live(now_ns)
+    pub fn live(&self, now: ObsNs) -> bool {
+        self.live.live(now)
     }
 
     /// Pre-anchor immediate floor raise for a late head candidate.
     pub fn before_anchor(
         &mut self,
-        received_ns: u64,
-        pts_ns: i64,
+        received: ObsNs,
+        pts: PtsNs,
         offset_ns: i64,
         tick_ns: u64,
     ) -> Option<DelayRaise> {
         self.late_window = None;
         self.raise_to(
-            received_ns as i64 - pts_ns + tick_ns as i64,
+            received.offset_from_pts(pts) + tick_ns as i64,
             offset_ns,
             tick_ns,
             0,
@@ -354,21 +433,21 @@ impl VideoDelay {
     /// Post-anchor hand-over observation; raises only on recurring lateness.
     pub fn note(
         &mut self,
-        now_ns: u64,
-        pts_ns: i64,
+        now: ObsNs,
+        pts: PtsNs,
         offset_ns: i64,
         tick_ns: u64,
     ) -> Option<DelayRaise> {
-        let need_ns = now_ns as i64 - pts_ns;
-        let raise = self.expire(now_ns, offset_ns, tick_ns);
+        let need_ns = now.offset_from_pts(pts);
+        let raise = self.expire(now, offset_ns, tick_ns);
         if need_ns > offset_ns + self.delay_ns(offset_ns) as i64 {
             let w = self.late_window.get_or_insert(LateWindow {
-                since_ns: now_ns,
-                last_ns: now_ns,
+                since: now,
+                last: now,
                 frames: 0,
                 worst_ns: i64::MIN,
             });
-            w.last_ns = now_ns;
+            w.last = now;
             w.frames += 1;
             w.worst_ns = w.worst_ns.max(need_ns);
         }
@@ -376,14 +455,14 @@ impl VideoDelay {
     }
 
     /// Close and judge an elapsed late-frame window.
-    pub fn expire(&mut self, now_ns: u64, offset_ns: i64, tick_ns: u64) -> Option<DelayRaise> {
+    pub fn expire(&mut self, now: ObsNs, offset_ns: i64, tick_ns: u64) -> Option<DelayRaise> {
         let w = self.late_window?;
-        if now_ns.saturating_sub(w.since_ns) < self.window_ns {
+        if now.saturating_sub(w.since) < self.window_ns {
             return None;
         }
         self.late_window = None;
-        let recurring = w.frames >= self.min_frames
-            && w.last_ns.saturating_sub(w.since_ns) >= self.window_ns / 2;
+        let recurring =
+            w.frames >= self.min_frames && w.last.saturating_sub(w.since) >= self.window_ns / 2;
         recurring
             .then(|| self.raise_to(w.worst_ns, offset_ns, tick_ns, w.frames))
             .flatten()
@@ -393,11 +472,11 @@ impl VideoDelay {
     /// full continuous relax window needed strictly less floor.
     pub fn note_arrival(&mut self, a: FrameArrival) -> Option<DelayRelax> {
         let tick = a.tick_ns as i64;
-        let need_ns = a.received_ns as i64 - a.pts_ns + tick;
+        let need_ns = a.received.offset_from_pts(a.pts) + tick;
         if let DelayFloor::Slewing {
             floor_ns,
             to_ns,
-            at_ns,
+            at,
         } = self.floor
         {
             let keep_ns = need_ns + tick;
@@ -407,36 +486,27 @@ impl VideoDelay {
                 DelayFloor::Slewing {
                     floor_ns,
                     to_ns: to_ns.max(keep_ns),
-                    at_ns,
+                    at,
                 }
             };
         }
 
-        if self
-            .needs_span
-            .is_some_and(|(_, last)| a.now_ns.saturating_sub(last) > self.window_ns)
-        {
-            self.needs.clear();
-            self.needs_span = None;
-        }
-        let since_ns = self.needs_span.map_or(a.now_ns, |(s, _)| s);
-        self.needs_span = Some((since_ns, a.now_ns));
-        self.needs.push(a.now_ns, need_ns);
+        let status = self.needs.push(a.now, need_ns);
 
         let DelayFloor::Steady { floor_ns } = self.floor else {
             return None;
         };
-        if a.now_ns.saturating_sub(since_ns) < self.relax_window_ns {
+        if status != SpanStatus::Ready {
             return None;
         }
-        let to_ns = self.needs.value()? + tick;
+        let to_ns = self.needs.high()? + tick;
         if floor_ns <= to_ns.saturating_add(self.relax_min_ns as i64) {
             return None;
         }
         self.floor = DelayFloor::Slewing {
             floor_ns,
             to_ns,
-            at_ns: a.now_ns,
+            at: a.now,
         };
         Some(DelayRelax {
             from_ns: self.delay_ns(a.offset_ns),
@@ -446,12 +516,12 @@ impl VideoDelay {
         })
     }
 
-    /// Advance an active relax slew to `now_ns` at `rate`.
-    pub fn ramp(&mut self, now_ns: u64, rate: f64, offset_ns: i64) -> Option<RampStep> {
+    /// Advance an active relax slew to `now` at `rate`.
+    pub fn ramp(&mut self, now: ObsNs, rate: f64, offset_ns: i64) -> Option<RampStep> {
         let DelayFloor::Slewing {
             floor_ns,
             to_ns,
-            at_ns,
+            at,
         } = self.floor
         else {
             return None;
@@ -461,7 +531,7 @@ impl VideoDelay {
         let mut next_ns = if to_ns >= start_ns {
             to_ns
         } else {
-            let step_ns = (now_ns.saturating_sub(at_ns) as f64 * rate.max(0.0)) as i64;
+            let step_ns = (now.saturating_sub(at) as f64 * rate.max(0.0)) as i64;
             (start_ns - step_ns).max(to_ns)
         };
         if next_ns <= offset_ns {
@@ -474,7 +544,7 @@ impl VideoDelay {
             DelayFloor::Slewing {
                 floor_ns: next_ns,
                 to_ns,
-                at_ns: now_ns,
+                at: now,
             }
         };
         let delay_ns = self.delay_ns(offset_ns);
@@ -516,7 +586,6 @@ impl VideoDelay {
 
     fn forget_needs(&mut self) {
         self.needs.clear();
-        self.needs_span = None;
         if let DelayFloor::Slewing { floor_ns, .. } = self.floor {
             self.floor = DelayFloor::Steady { floor_ns };
         }
@@ -560,7 +629,7 @@ pub struct HoldChange {
 /// Sustained-raise / slow-relax hysteresis tracker over skew or burst readings.
 #[derive(Debug)]
 pub struct AudioHold {
-    first_ns: Option<u64>,
+    first: Option<ObsNs>,
     lowest: WindowExtreme,
     highest: WindowExtreme,
 }
@@ -568,21 +637,21 @@ pub struct AudioHold {
 impl AudioHold {
     /// Forget every reading.
     pub fn reset(&mut self) {
-        self.first_ns = None;
+        self.first = None;
         self.lowest.clear();
         self.highest.clear();
     }
 
     /// Whether any reading has been taken since the last reset.
     pub fn measured(&self) -> bool {
-        self.first_ns.is_some()
+        self.first.is_some()
     }
 
-    /// Record a reading (ns) at `now_ns`.
-    pub fn observe(&mut self, now_ns: u64, reading_ns: i64) {
-        self.first_ns.get_or_insert(now_ns);
-        self.lowest.push(now_ns, reading_ns);
-        self.highest.push(now_ns, reading_ns);
+    /// Record a reading (ns) at `now`.
+    pub fn observe(&mut self, now: ObsNs, reading_ns: i64) {
+        self.first.get_or_insert(now);
+        self.lowest.push(now, reading_ns);
+        self.highest.push(now, reading_ns);
     }
 
     /// Pre-prime sizing: raise only, based on the worst reading so far.
@@ -591,8 +660,8 @@ impl AudioHold {
     }
 
     /// Post-prime regulation: raise on sustained skew, release on sustained calm.
-    pub fn regulate(&self, now_ns: u64, current_ms: i32, covered_ms: i32) -> Option<HoldChange> {
-        let elapsed = now_ns.saturating_sub(self.first_ns?);
+    pub fn regulate(&self, now: ObsNs, current_ms: i32, covered_ms: i32) -> Option<HoldChange> {
+        let elapsed = now.saturating_sub(self.first?);
         if elapsed >= RAISE_WINDOW_NS
             && let Some(c) = self
                 .lowest
@@ -635,7 +704,7 @@ impl AudioHold {
 impl Default for AudioHold {
     fn default() -> Self {
         Self {
-            first_ns: None,
+            first: None,
             lowest: WindowExtreme::new(RAISE_WINDOW_NS, Extreme::Lowest),
             highest: WindowExtreme::new(RELAX_WINDOW_NS, Extreme::Highest),
         }
@@ -646,38 +715,27 @@ impl Default for AudioHold {
 /// and feeds it through an [`AudioHold`] hysteresis filter.
 #[derive(Debug)]
 pub struct AudioBursts {
-    span: Option<(u64, u64)>,
-    lowest: WindowExtreme,
-    highest: WindowExtreme,
+    window: TimedSpan,
     readings: AudioHold,
 }
 
 impl AudioBursts {
     /// Forget every reading.
     pub fn reset(&mut self) {
-        self.span = None;
-        self.lowest.clear();
-        self.highest.clear();
+        self.window.clear();
         self.readings.reset();
     }
 
-    /// Record an audio frame stamped `pts_ns` arriving at `received_ns`.
-    pub fn observe(&mut self, received_ns: u64, pts_ns: i64) {
-        if self
-            .span
-            .is_some_and(|(_, last)| received_ns.saturating_sub(last) > BURST_WINDOW_NS)
-        {
-            self.reset();
-        }
-        let since_ns = self.span.map_or(received_ns, |(s, _)| s);
-        self.span = Some((since_ns, received_ns));
-        let late_ns = received_ns as i64 - pts_ns;
-        self.lowest.push(received_ns, late_ns);
-        self.highest.push(received_ns, late_ns);
-        if received_ns.saturating_sub(since_ns) >= BURST_WINDOW_NS
-            && let (Some(low), Some(high)) = (self.lowest.value(), self.highest.value())
-        {
-            self.readings.observe(received_ns, high - low);
+    /// Record an audio frame stamped `pts` arriving at `received`.
+    pub fn observe(&mut self, received: ObsNs, pts: PtsNs) {
+        match self.window.push(received, received.offset_from_pts(pts)) {
+            SpanStatus::ResetByGap => self.readings.reset(),
+            SpanStatus::Warming => {}
+            SpanStatus::Ready => {
+                if let Some(spread) = self.window.spread() {
+                    self.readings.observe(received, spread);
+                }
+            }
         }
     }
 
@@ -687,17 +745,15 @@ impl AudioBursts {
     }
 
     /// Post-prime hold decision over burst spans.
-    pub fn regulate(&self, now_ns: u64, current_ms: i32, covered_ms: i32) -> Option<HoldChange> {
-        self.readings.regulate(now_ns, current_ms, covered_ms)
+    pub fn regulate(&self, now: ObsNs, current_ms: i32, covered_ms: i32) -> Option<HoldChange> {
+        self.readings.regulate(now, current_ms, covered_ms)
     }
 }
 
 impl Default for AudioBursts {
     fn default() -> Self {
         Self {
-            span: None,
-            lowest: WindowExtreme::new(BURST_WINDOW_NS, Extreme::Lowest),
-            highest: WindowExtreme::new(BURST_WINDOW_NS, Extreme::Highest),
+            window: TimedSpan::min_max(BURST_WINDOW_NS, BURST_WINDOW_NS),
             readings: AudioHold::default(),
         }
     }
@@ -714,17 +770,17 @@ mod tests {
     #[test]
     fn arrival_floor_distinguishes_catchup_from_live() {
         let mut f = ArrivalFloor::default();
-        let t0 = 10_000 * MS;
+        let t0 = ObsNs(10_000 * MS);
         let mut now = t0;
         for i in 0..39u64 {
-            now = t0 + i * FRAME / 4;
-            f.note(now, (i * FRAME) as i64);
+            now = t0.add_ns(i * FRAME / 4);
+            f.note(now, PtsNs((i * FRAME) as i64));
             assert!(!f.live(now));
         }
         let mut live = false;
         for i in 39..60u64 {
-            now += FRAME;
-            f.note(now, (i * FRAME) as i64);
+            now = now.add_ns(FRAME);
+            f.note(now, PtsNs((i * FRAME) as i64));
             live |= f.live(now);
         }
         assert!(live);
@@ -734,23 +790,23 @@ mod tests {
     fn video_delay_raises_and_slews_back() {
         let mut d = VideoDelay::default();
         let o = -7_000 * MS as i64;
-        let pts = 10_000 * MS as i64;
+        let pts = PtsNs(10_000 * MS as i64);
         // Arrives 200 ms after undelayed due time -> immediate pre-anchor raise.
         let r = d
-            .before_anchor((pts + o) as u64 + 200 * MS, pts, o, TICK)
+            .before_anchor(pts.with_offset(o).add_ns(200 * MS), pts, o, TICK)
             .unwrap();
         assert!(r.to_ns >= 200 * MS);
 
         // Clean frames over the relax window start a slew down.
-        let mut now = 20_000 * MS;
+        let mut now = ObsNs(20_000 * MS);
         let mut relaxed = None;
         for i in 0..400u64 {
-            now += FRAME;
-            let p = pts + (i * FRAME) as i64;
+            now = now.add_ns(FRAME);
+            let p = pts.add_ns((i * FRAME) as i64);
             if let Some(rel) = d.note_arrival(FrameArrival {
-                now_ns: now,
-                received_ns: (p + o) as u64 - 50 * MS,
-                pts_ns: p,
+                now,
+                received: p.with_offset(o).sub_ns(50 * MS),
+                pts: p,
                 offset_ns: o,
                 tick_ns: TICK,
             }) {
@@ -759,7 +815,7 @@ mod tests {
             }
         }
         assert!(relaxed.is_some());
-        let step = d.ramp(now + 10_000 * MS, 0.05, o).unwrap();
+        let step = d.ramp(now.add_ns(10_000 * MS), 0.05, o).unwrap();
         assert!(step.done);
         assert_eq!(step.delay_ns, 0);
     }
@@ -767,9 +823,9 @@ mod tests {
     #[test]
     fn audio_hold_raises_and_releases_with_hysteresis() {
         let mut h = AudioHold::default();
-        let mut t = 0u64;
+        let mut t = ObsNs(0);
         for _ in 0..100 {
-            t += FRAME;
+            t = t.add_ns(FRAME);
             h.observe(t, 400 * MS as i64);
         }
         let raised = h.regulate(t, 0, 200).unwrap();
@@ -777,7 +833,7 @@ mod tests {
 
         let mut released = None;
         for _ in 0..400 {
-            t += FRAME;
+            t = t.add_ns(FRAME);
             h.observe(t, 150 * MS as i64);
             if let Some(c) = h.regulate(t, 300, 200) {
                 released = Some(c);
@@ -790,9 +846,9 @@ mod tests {
     #[test]
     fn wait_gate_transitions_cleanly() {
         let mut gate = WaitGate::Idle;
-        assert_eq!(gate.poll(100, 50, false), WaitStatus::Wait);
-        assert_eq!(gate.poll(149, 50, false), WaitStatus::Wait);
-        assert_eq!(gate.poll(150, 50, false), WaitStatus::TimedOut);
-        assert_eq!(gate.poll(200, 50, false), WaitStatus::Ready);
+        assert_eq!(gate.poll(ObsNs(100), 50, false), WaitStatus::Wait);
+        assert_eq!(gate.poll(ObsNs(149), 50, false), WaitStatus::Wait);
+        assert_eq!(gate.poll(ObsNs(150), 50, false), WaitStatus::TimedOut);
+        assert_eq!(gate.poll(ObsNs(200), 50, false), WaitStatus::Ready);
     }
 }

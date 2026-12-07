@@ -64,6 +64,8 @@ pub(crate) struct OidcEndpoints {
 pub enum ApiError {
     /// Not signed in or session expired (401).
     Unauthorized,
+    /// Caller requested cancellation (e.g. plugin shutdown).
+    Cancelled,
     Forbidden(String),
     NotFound(String),
     Http(String),
@@ -74,6 +76,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => f.write_str("not signed in"),
+            Self::Cancelled => f.write_str("request cancelled"),
             Self::Forbidden(d) if d.is_empty() => f.write_str("not allowed to pull this ingest"),
             Self::Forbidden(d) => write!(f, "not allowed to pull this ingest: {d}"),
             Self::NotFound(d) if d.is_empty() => f.write_str("ingest not found"),
@@ -81,6 +84,54 @@ impl fmt::Display for ApiError {
             Self::Http(e) => f.write_str(e),
             Self::Json(e) => write!(f, "malformed response: {e}"),
         }
+    }
+}
+
+/// Current dialog settings for one provider slot's ingest picker.
+#[derive(Clone, Copy, Debug)]
+pub struct PickInput<'a> {
+    pub selected_ingest: Option<&'a str>,
+    pub resolved_id: Option<&'a str>,
+    pub resolved_url: Option<&'a str>,
+    pub current_url: Option<&'a str>,
+    /// Sole ingest available when the user has not picked one yet and `current_url` is empty.
+    pub only_ingest: Option<&'a str>,
+}
+
+/// Pure decision for a provider ingest picker modification event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickDecision {
+    /// Nothing to change.
+    NoChange,
+    /// The URL was manually edited away from the previously resolved ingest; clear saved pick.
+    ResetStale,
+    /// Resolve `ingest_id` (and write it into the picker first if `auto_selected`).
+    Resolve {
+        ingest_id: String,
+        auto_selected: bool,
+    },
+}
+
+/// Decide how the ingest picker should react to the current dialog settings.
+#[must_use]
+pub fn decide_ingest_pick(input: PickInput<'_>) -> PickDecision {
+    let (pick, auto_selected) = match input.selected_ingest {
+        Some(p) => (p, false),
+        None => match input.only_ingest {
+            Some(only) => (only, true),
+            None => return PickDecision::NoChange,
+        },
+    };
+    if input.resolved_id == Some(pick) {
+        return if input.resolved_url == input.current_url {
+            PickDecision::NoChange
+        } else {
+            PickDecision::ResetStale
+        };
+    }
+    PickDecision::Resolve {
+        ingest_id: pick.to_owned(),
+        auto_selected,
     }
 }
 
@@ -166,17 +217,25 @@ fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(triple)
 }
 
+fn build_agent(connect_s: u64, global_s: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(connect_s)))
+        .timeout_global(Some(Duration::from_secs(global_s)))
+        .http_status_as_error(false)
+        .user_agent(crate::user_agent())
+        .build()
+        .into()
+}
+
 pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(5)))
-            .http_status_as_error(false)
-            .user_agent(crate::user_agent())
-            .build()
-            .into()
-    })
+    AGENT.get_or_init(|| build_agent(3, 5))
+}
+
+/// Short-timeout HTTP agent for background URL rechecks so shutdown never stalls long.
+pub(crate) fn quick_agent() -> &'static ureq::Agent {
+    static QUICK: OnceLock<ureq::Agent> = OnceLock::new();
+    QUICK.get_or_init(|| build_agent(2, 3))
 }
 
 fn get_text(url: &str) -> Result<String, String> {
@@ -280,8 +339,12 @@ pub(crate) fn fetch_discovery(
     Ok((doc, oidc))
 }
 
-fn authed_get<T: serde::de::DeserializeOwned>(url: &str, token: &str) -> Result<T, ApiError> {
-    let mut response = agent()
+fn authed_get<T: serde::de::DeserializeOwned>(
+    client: &ureq::Agent,
+    url: &str,
+    token: &str,
+) -> Result<T, ApiError> {
+    let mut response = client
         .get(url)
         .header("Accept", "application/json")
         .header("Authorization", format!("Bearer {token}"))
@@ -320,7 +383,7 @@ fn keep_valid(ingests: Vec<Ingest>) -> Vec<Ingest> {
 }
 
 pub(crate) fn list_ingests(endpoint: &str, token: &str) -> Result<Vec<Ingest>, ApiError> {
-    let list: IngestList = authed_get(endpoint, token)?;
+    let list: IngestList = authed_get(agent(), endpoint, token)?;
     Ok(keep_valid(list.ingests))
 }
 
@@ -329,9 +392,14 @@ struct Resolved {
     url: String,
 }
 
-pub(crate) fn resolve_url(endpoint: &str, id: &str, token: &str) -> Result<String, ApiError> {
+pub(crate) fn resolve_url_with(
+    client: &ureq::Agent,
+    endpoint: &str,
+    id: &str,
+    token: &str,
+) -> Result<String, ApiError> {
     let url = format!("{}/{id}/url", endpoint.trim_end_matches('/'));
-    let resolved: Resolved = authed_get(&url, token)?;
+    let resolved: Resolved = authed_get(client, &url, token)?;
     if resolved.url.trim().is_empty() {
         return Err(ApiError::Json("empty url".to_owned()));
     }
@@ -416,5 +484,65 @@ mod tests {
         ]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "ok_1:a-b.c");
+    }
+
+    #[test]
+    fn decide_ingest_pick_covers_all_transitions() {
+        assert_eq!(
+            decide_ingest_pick(PickInput {
+                selected_ingest: None,
+                resolved_id: None,
+                resolved_url: None,
+                current_url: None,
+                only_ingest: None,
+            }),
+            PickDecision::NoChange
+        );
+        assert_eq!(
+            decide_ingest_pick(PickInput {
+                selected_ingest: None,
+                resolved_id: None,
+                resolved_url: None,
+                current_url: None,
+                only_ingest: Some("solo"),
+            }),
+            PickDecision::Resolve {
+                ingest_id: "solo".into(),
+                auto_selected: true,
+            }
+        );
+        assert_eq!(
+            decide_ingest_pick(PickInput {
+                selected_ingest: Some("cam-1"),
+                resolved_id: Some("cam-1"),
+                resolved_url: Some("srt://a:4000"),
+                current_url: Some("srt://a:4000"),
+                only_ingest: None,
+            }),
+            PickDecision::NoChange
+        );
+        assert_eq!(
+            decide_ingest_pick(PickInput {
+                selected_ingest: Some("cam-1"),
+                resolved_id: Some("cam-1"),
+                resolved_url: Some("srt://a:4000"),
+                current_url: Some("srt://manual:5000"),
+                only_ingest: None,
+            }),
+            PickDecision::ResetStale
+        );
+        assert_eq!(
+            decide_ingest_pick(PickInput {
+                selected_ingest: Some("cam-2"),
+                resolved_id: Some("cam-1"),
+                resolved_url: Some("srt://a:4000"),
+                current_url: Some("srt://a:4000"),
+                only_ingest: None,
+            }),
+            PickDecision::Resolve {
+                ingest_id: "cam-2".into(),
+                auto_selected: false,
+            }
+        );
     }
 }

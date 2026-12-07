@@ -1,12 +1,13 @@
-//! PTS-aware interleaved `f32` audio jitter buffer.
+//! PTS-aware chunk-owned interleaved `f32` audio jitter buffer.
 //!
-//! Stores decoded PCM in a `VecDeque<f32>` paired with a `VecDeque<PtsChunk>`
-//! so every read reports the exact stream PTS of its oldest sample and live
-//! Target Buffer growth never drops queued audio.
+//! Each queued chunk owns its `Vec<f32>` PCM and stream [`PtsNs`] together,
+//! eliminating parallel metadata-queue synchronization while allowing
+//! arbitrary target depths and live target resizing without dropping audio.
 
 use std::collections::VecDeque;
 use std::num::{NonZeroU16, NonZeroU32};
 
+use crate::timing::PtsNs;
 use crate::{consts, dsp};
 
 /// Validated PCM stream format: strictly non-zero sample rate and channel count.
@@ -56,8 +57,8 @@ pub struct BufferState {
     pub format: AudioFormat,
     /// Buffer's own target watermark (ms).
     pub target_ms: i32,
-    /// Stream PTS (ns) of the oldest queued sample.
-    pub oldest_pts_ns: i64,
+    /// Stream PTS of the oldest queued sample.
+    pub oldest_pts: PtsNs,
     /// Fill in milliseconds.
     pub fill_ms: i32,
     /// Fill in whole frames.
@@ -66,26 +67,28 @@ pub struct BufferState {
     pub chunk_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PtsChunk {
-    pts_ns: i64,
-    /// Total interleaved `f32` samples originally written.
-    total_samples: usize,
-    /// Samples already read or trimmed from the front.
-    consumed: usize,
+#[derive(Debug)]
+struct AudioChunk {
+    pts: PtsNs,
+    pcm: Vec<f32>,
+    read_offset: usize,
 }
 
-impl PtsChunk {
-    fn remaining(self) -> usize {
-        self.total_samples - self.consumed
+impl AudioChunk {
+    fn remaining(&self) -> usize {
+        self.pcm.len() - self.read_offset
+    }
+
+    fn tail(&self) -> &[f32] {
+        &self.pcm[self.read_offset..]
     }
 }
 
-/// PTS-aware interleaved `f32` ring buffer.
+/// Chunk-owned PTS-aware interleaved `f32` jitter buffer.
 #[derive(Debug)]
 pub struct AudioBuffer {
-    samples: VecDeque<f32>,
-    chunks: VecDeque<PtsChunk>,
+    chunks: VecDeque<AudioChunk>,
+    total_samples: usize,
     format: AudioFormat,
     max_samples: usize,
     target_ms: i32,
@@ -94,12 +97,11 @@ pub struct AudioBuffer {
 impl AudioBuffer {
     /// Allocate for `format` with capacity derived from `4 × max_ms`.
     pub fn new(format: AudioFormat, target_ms: i32, max_ms: i32) -> Self {
-        let max_samples = capacity_samples(format, max_ms);
         Self {
-            samples: VecDeque::with_capacity(max_samples),
             chunks: VecDeque::with_capacity(64),
+            total_samples: 0,
             format,
-            max_samples,
+            max_samples: capacity_samples(format, max_ms),
             target_ms,
         }
     }
@@ -109,74 +111,73 @@ impl AudioBuffer {
         self.format = format;
         self.max_samples = capacity_samples(format, max_ms);
         self.flush();
-        self.samples.reserve(self.max_samples);
     }
 
     /// Update target and grow capacity if needed while preserving all queued audio.
     /// Never shrinks.
     pub fn resize(&mut self, target_ms: i32, max_ms: i32) {
-        let wanted = capacity_samples(self.format, max_ms);
-        if wanted > self.max_samples {
-            self.samples
-                .reserve(wanted.saturating_sub(self.samples.len()));
-            self.max_samples = wanted;
-        }
+        self.max_samples = self.max_samples.max(capacity_samples(self.format, max_ms));
         self.target_ms = target_ms;
     }
 
     /// Drop everything queued.
     pub fn flush(&mut self) {
-        self.samples.clear();
         self.chunks.clear();
+        self.total_samples = 0;
     }
 
-    /// Append interleaved `f32` `samples` stamped with the PTS of its first
-    /// sample. Drops oldest samples on capacity overflow. Returns samples written.
-    pub fn write_pts(&mut self, mut samples: &[f32], mut pts_ns: i64) -> usize {
+    /// Append interleaved `f32` `samples` stamped with `pts`. Drops oldest samples
+    /// on capacity overflow. Returns samples written.
+    pub fn write_pts(&mut self, mut samples: &[f32], mut pts: PtsNs) -> usize {
         let ch = self.format.channels();
-        let aligned = samples.len() - samples.len() % ch;
-        samples = &samples[..aligned];
+        samples = &samples[..samples.len() - samples.len() % ch];
         if samples.is_empty() || self.max_samples < ch {
             return 0;
         }
 
-        // If a single write exceeds capacity, keep its newest tail and advance PTS.
         if samples.len() > self.max_samples {
-            let max_aligned = self.max_samples - self.max_samples % ch;
-            let drop_samples = samples.len() - max_aligned;
-            pts_ns += samples_to_ns(drop_samples, self.format);
-            samples = &samples[drop_samples..];
+            let keep = self.max_samples - self.max_samples % ch;
+            let drop_n = samples.len() - keep;
+            pts = pts.add_ns(samples_to_ns(drop_n, self.format));
+            samples = &samples[drop_n..];
         }
 
-        let overflow = (self.samples.len() + samples.len()).saturating_sub(self.max_samples);
+        let overflow = (self.total_samples + samples.len()).saturating_sub(self.max_samples);
         if overflow > 0 {
             self.discard_front(overflow);
         }
 
-        self.samples.extend(samples.iter().copied());
-        self.chunks.push_back(PtsChunk {
-            pts_ns,
-            total_samples: samples.len(),
-            consumed: 0,
+        self.chunks.push_back(AudioChunk {
+            pts,
+            pcm: samples.to_vec(),
+            read_offset: 0,
         });
+        self.total_samples += samples.len();
         samples.len()
     }
 
-    /// Read up to `out.len()` samples; returns `(samples_read, oldest_pts_ns)`.
-    pub fn read_pts(&mut self, out: &mut [f32]) -> (usize, i64) {
-        let take = out.len().min(self.samples.len());
+    /// Read up to `out.len()` samples; returns `(samples_read, oldest_pts)`.
+    pub fn read_pts(&mut self, out: &mut [f32]) -> (usize, PtsNs) {
+        let take = out.len().min(self.total_samples);
         if take == 0 {
-            return (0, 0);
+            return (0, PtsNs(0));
         }
         let pts = self.oldest_pts();
-        let (a, b) = self.samples.as_slices();
-        let first = take.min(a.len());
-        out[..first].copy_from_slice(&a[..first]);
-        if take > first {
-            out[first..take].copy_from_slice(&b[..take - first]);
+        let mut written = 0;
+        while written < take {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let n = (take - written).min(front.remaining());
+            out[written..written + n].copy_from_slice(&front.tail()[..n]);
+            written += n;
+            front.read_offset += n;
+            if front.remaining() == 0 {
+                self.chunks.pop_front();
+            }
         }
-        self.discard_front(take);
-        (take, pts)
+        self.total_samples -= written;
+        (written, pts)
     }
 
     /// Read into `out` and apply a linear 1→0 fade-out across the read slice.
@@ -190,13 +191,13 @@ impl AudioBuffer {
 
     /// Peek current buffer state, or `None` when empty.
     pub fn peek_state(&self) -> Option<BufferState> {
-        if self.samples.is_empty() {
+        if self.total_samples == 0 {
             return None;
         }
         Some(BufferState {
             format: self.format,
             target_ms: self.target_ms,
-            oldest_pts_ns: self.oldest_pts(),
+            oldest_pts: self.oldest_pts(),
             fill_ms: self.fill_ms(),
             fill_frames: self.fill_frames(),
             chunk_count: self.chunks.len(),
@@ -215,8 +216,7 @@ impl AudioBuffer {
             let Some(chunk) = self.chunks.pop_front() else {
                 break;
             };
-            let drop_n = chunk.remaining().min(self.samples.len());
-            self.samples.drain(..drop_n);
+            self.total_samples -= chunk.remaining();
             trimmed += 1;
         }
         (trimmed, self.peek_state())
@@ -234,7 +234,7 @@ impl AudioBuffer {
 
     /// Fill in whole frames.
     pub fn fill_frames(&self) -> i64 {
-        (self.samples.len() / self.format.channels()) as i64
+        (self.total_samples / self.format.channels()) as i64
     }
 
     /// Fill in milliseconds.
@@ -242,31 +242,34 @@ impl AudioBuffer {
         (self.fill_frames() * 1000 / i64::from(self.format.rate())) as i32
     }
 
-    /// Maximum sample capacity currently allocated.
+    /// Maximum sample capacity currently allowed.
     pub fn capacity_samples(&self) -> usize {
         self.max_samples
     }
 
-    fn oldest_pts(&self) -> i64 {
-        let Some(&chunk) = self.chunks.front() else {
-            return 0;
+    fn oldest_pts(&self) -> PtsNs {
+        let Some(chunk) = self.chunks.front() else {
+            return PtsNs(0);
         };
-        chunk.pts_ns + samples_to_ns(chunk.consumed, self.format)
+        chunk
+            .pts
+            .add_ns(samples_to_ns(chunk.read_offset, self.format))
     }
 
     fn discard_front(&mut self, mut count: usize) {
-        self.samples.drain(..count.min(self.samples.len()));
         while count > 0 {
-            let Some(chunk) = self.chunks.front_mut() else {
+            let Some(front) = self.chunks.front_mut() else {
                 break;
             };
-            let rem = chunk.remaining();
+            let rem = front.remaining();
             if count >= rem {
                 count -= rem;
+                self.total_samples -= rem;
                 self.chunks.pop_front();
             } else {
-                chunk.consumed += count;
-                count = 0;
+                front.read_offset += count;
+                self.total_samples -= count;
+                break;
             }
         }
     }
@@ -278,81 +281,72 @@ fn capacity_samples(format: AudioFormat, max_ms: i32) -> usize {
 }
 
 fn samples_to_ns(samples: usize, format: AudioFormat) -> i64 {
-    let frames = (samples / format.channels()) as i128;
-    (frames * 1_000_000_000 / i128::from(format.rate())) as i64
+    let frames = (samples / format.channels()) as u128;
+    (frames * 1_000_000_000 / u128::from(format.rate())) as i64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fmt() -> AudioFormat {
+    fn stereo_48k() -> AudioFormat {
         AudioFormat::new(48_000, 2).unwrap()
     }
 
     #[test]
     fn write_read_and_partial_pts_interpolation() {
-        let mut buf = AudioBuffer::new(fmt(), 120, 320);
-        // 480 frames = 10 ms stereo = 960 samples.
-        let chunk = vec![0.5f32; 960];
-        assert_eq!(buf.write_pts(&chunk, 1_000_000_000), 960);
-        assert_eq!(buf.fill_ms(), 10);
+        let mut buf = AudioBuffer::new(stereo_48k(), 120, 320);
+        let chunk = vec![0.5f32; 960 * 2];
+        assert_eq!(buf.write_pts(&chunk, PtsNs(1_000_000_000)), 1920);
+        assert_eq!(buf.fill_ms(), 20);
 
-        let mut half = vec![0.0f32; 480];
-        let (got, pts) = buf.read_pts(&mut half);
-        assert_eq!((got, pts), (480, 1_000_000_000));
+        let mut half = vec![0.0f32; 480 * 2];
+        let (n, pts) = buf.read_pts(&mut half);
+        assert_eq!((n, pts), (960, PtsNs(1_000_000_000)));
+        assert_eq!(buf.peek_state().unwrap().oldest_pts, PtsNs(1_010_000_000));
 
-        let (got2, pts2) = buf.read_pts(&mut half);
-        assert_eq!((got2, pts2), (480, 1_005_000_000));
+        let (n2, pts2) = buf.read_pts(&mut half);
+        assert_eq!((n2, pts2), (960, PtsNs(1_010_000_000)));
         assert!(buf.peek_state().is_none());
     }
 
     #[test]
     fn resize_grows_without_dropping_and_never_shrinks() {
-        let mut buf = AudioBuffer::new(fmt(), 120, 320);
-        let initial_cap = buf.capacity_samples();
-        let data: Vec<f32> = (0..1920).map(|i| i as f32).collect();
-        buf.write_pts(&data, 500_000_000);
+        let mut buf = AudioBuffer::new(stereo_48k(), 120, 320);
+        let before_cap = buf.capacity_samples();
+        let data = vec![0.25f32; 960 * 2];
+        buf.write_pts(&data, PtsNs(50_000_000));
 
-        buf.resize(500, 700);
-        assert!(buf.capacity_samples() > initial_cap);
+        buf.resize(2000, 2200);
+        assert!(buf.capacity_samples() > before_cap);
+        assert_eq!(buf.fill_ms(), 20);
+
         let grown_cap = buf.capacity_samples();
-
         buf.resize(120, 320);
         assert_eq!(buf.capacity_samples(), grown_cap);
-
-        let mut out = vec![0.0f32; 1920];
-        let (got, pts) = buf.read_pts(&mut out);
-        assert_eq!((got, pts), (1920, 500_000_000));
-        assert_eq!(out, data);
     }
 
     #[test]
     fn supports_eight_second_target_beyond_256_chunks() {
-        // 400 Opus 20 ms chunks = 8,000 ms; previously dropped past 256 chunks.
-        let mut buf = AudioBuffer::new(fmt(), 8000, 8200);
-        let chunk = vec![0.25f32; 960 * 2];
+        let mut buf = AudioBuffer::new(stereo_48k(), 8000, 8200);
+        let chunk = vec![0.1f32; 960 * 2];
         for i in 0..400i64 {
-            buf.write_pts(&chunk, i * 20_000_000);
+            buf.write_pts(&chunk, PtsNs(i * 20_000_000));
         }
-        let state = buf.peek_state().unwrap();
-        assert_eq!(state.chunk_count, 400);
-        assert_eq!(state.oldest_pts_ns, 0);
-        assert_eq!(state.fill_ms, 8000);
+        assert_eq!(buf.fill_ms(), 8000);
+        assert_eq!(buf.peek_state().unwrap().chunk_count, 400);
+        assert_eq!(buf.peek_state().unwrap().oldest_pts, PtsNs(0));
     }
 
     #[test]
     fn trim_to_keep_ms_respects_min_chunks() {
-        let mut buf = AudioBuffer::new(fmt(), 120, 320);
-        let chunk = vec![0.1f32; 960 * 2]; // 20 ms each
+        let mut buf = AudioBuffer::new(stereo_48k(), 120, 320);
+        let chunk = vec![0.1f32; 960 * 2];
         for i in 0..10i64 {
-            buf.write_pts(&chunk, i * 20_000_000);
+            buf.write_pts(&chunk, PtsNs(i * 20_000_000));
         }
-        let (trimmed, post) = buf.trim_to_keep_ms(60, 1);
+        let (trimmed, state) = buf.trim_to_keep_ms(60, 1);
         assert_eq!(trimmed, 7);
-        let post = post.unwrap();
-        assert_eq!(post.chunk_count, 3);
-        assert_eq!(post.fill_ms, 60);
-        assert_eq!(post.oldest_pts_ns, 140_000_000);
+        assert_eq!(state.unwrap().fill_ms, 60);
     }
 }

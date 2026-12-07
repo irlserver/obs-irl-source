@@ -173,8 +173,12 @@ impl fmt::Display for OAuthError {
     }
 }
 
-fn token_request(token_endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens, OAuthError> {
-    let mut response = protocol::agent()
+fn token_request(
+    client: &ureq::Agent,
+    token_endpoint: &str,
+    form: &[(&str, &str)],
+) -> Result<Tokens, OAuthError> {
+    let mut response = client
         .post(token_endpoint)
         .header("Accept", "application/json")
         .send_form(form.iter().copied())
@@ -197,6 +201,7 @@ pub(crate) fn exchange_code(
     code_verifier: &str,
 ) -> Result<Tokens, OAuthError> {
     token_request(
+        protocol::agent(),
         token_endpoint,
         &[
             ("grant_type", "authorization_code"),
@@ -208,12 +213,14 @@ pub(crate) fn exchange_code(
     )
 }
 
-pub(crate) fn refresh(
+pub(crate) fn refresh_with(
+    client: &ureq::Agent,
     token_endpoint: &str,
     client_id: &str,
     refresh_token: &str,
 ) -> Result<Tokens, OAuthError> {
     token_request(
+        client,
         token_endpoint,
         &[
             ("grant_type", "refresh_token"),

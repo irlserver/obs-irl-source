@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use irl_core::{HoldChange, WaitStatus, Watermarks, consts, timing};
+use irl_core::{HoldChange, ObsNs, PtsNs, WaitGate, WaitStatus, Watermarks, consts, timing};
 
 use crate::config::publish_watermarks;
 use crate::shared::{AudioState, Shared};
@@ -15,16 +15,16 @@ enum Need {
 }
 
 /// Video packet arrival: measure sender skew against latest decoded audio PTS.
-pub fn observe_video_packet(shared: &Shared, received_ns: u64, dts_ns: i64) {
+pub fn observe_video_packet(shared: &Shared, received: ObsNs, dts: PtsNs) {
     let mut state = shared.audio_state();
-    state.hold_live.note(received_ns, dts_ns);
-    let Some(audio_pts_ns) = state.latest_audio_stream_pts_ns else {
+    state.hold_live.note(received, dts);
+    let Some(audio_pts) = state.latest_audio_stream_pts else {
         return;
     };
-    if !state.hold_live.live(received_ns) {
+    if !state.hold_live.live(received) {
         return;
     }
-    state.hold.observe(received_ns, audio_pts_ns - dts_ns);
+    state.hold.observe(received, audio_pts.delta_ns(dts));
 
     let covered_ms = covered_ms(shared, &state);
     let change = if !state.clock.is_primed() {
@@ -32,7 +32,7 @@ pub fn observe_video_packet(shared: &Shared, received_ns: u64, dts_ns: i64) {
     } else if regulates(shared) {
         state
             .hold
-            .regulate(received_ns, state.hold_skew_ms, covered_ms)
+            .regulate(received, state.hold_skew_ms, covered_ms)
     } else {
         None
     };
@@ -42,18 +42,18 @@ pub fn observe_video_packet(shared: &Shared, received_ns: u64, dts_ns: i64) {
 }
 
 /// Audio frame arrival (caller holds `audio_state`, not `audio_buf`/`hot.target`).
-pub fn observe_audio_frame(shared: &Shared, state: &mut AudioState, received_ns: u64, pts_ns: i64) {
+pub fn observe_audio_frame(shared: &Shared, state: &mut AudioState, received: ObsNs, pts: PtsNs) {
     if shared.cfg.low_latency_audio {
         return;
     }
-    state.bursts.observe(received_ns, pts_ns);
+    state.bursts.observe(received, pts);
     let covered_ms = shared.hot.user_target_ms();
     let change = if !state.clock.is_primed() {
         state.bursts.before_prime(state.hold_bursts_ms, covered_ms)
     } else if regulates(shared) {
         state
             .bursts
-            .regulate(received_ns, state.hold_bursts_ms, covered_ms)
+            .regulate(received, state.hold_bursts_ms, covered_ms)
     } else {
         None
     };
@@ -68,12 +68,17 @@ pub fn read_was_paced(shared: &Shared) {
 }
 
 /// Whether ready-to-prime audio should wait briefly for a first video skew reading.
-pub fn prime_may_wait(shared: &Shared, state: &mut AudioState, now_ns: u64) -> bool {
+pub fn prime_may_wait(
+    shared: &Shared,
+    state: &AudioState,
+    hold_wait: &mut WaitGate,
+    now: ObsNs,
+) -> bool {
     if !shared.flags.video_present.load(Relaxed) {
         return false;
     }
-    match state.hold_wait.poll(
-        now_ns,
+    match hold_wait.poll(
+        now,
         consts::AUDIO_HOLD_PRIME_WAIT_MS * 1_000_000,
         state.hold.measured(),
     ) {
@@ -99,7 +104,6 @@ pub fn forget_readings(state: &mut AudioState) {
 /// Reset hold for a new connection and restore the user's Target Buffer.
 pub fn reset_connection(shared: &Shared, state: &mut AudioState) {
     forget_readings(state);
-    state.hold_wait.reset();
     state.hold_skew_ms = 0;
     state.hold_bursts_ms = 0;
     if state.hold_ms == 0 {

@@ -258,7 +258,7 @@ impl Source for IrlSource {
         if running.shared.flags.reconnecting.load(Relaxed) {
             return MediaState::Opening;
         }
-        let playing = running.shared.conn.video_ts_init.load(Relaxed)
+        let playing = running.shared.conn.video_playing.load(Relaxed)
             || running.shared.audio_state().clock.is_primed();
         if playing {
             MediaState::Playing
@@ -457,8 +457,8 @@ fn fit_to_canvas(source: SourceHandle) {
 #[must_use]
 pub fn av_skew_ms(shared: &Shared, audio: &AudioState) -> i64 {
     let video_pts_ns = shared.conn.video_arrival_pts_ns.load(Relaxed);
-    match (video_pts_ns != 0, audio.latest_audio_stream_pts_ns) {
-        (true, Some(audio_pts_ns)) => (video_pts_ns - audio_pts_ns) / 1_000_000,
+    match (video_pts_ns != 0, audio.latest_audio_stream_pts) {
+        (true, Some(audio_pts)) => (video_pts_ns - audio_pts.as_ns()) / 1_000_000,
         _ => 0,
     }
 }

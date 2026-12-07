@@ -9,12 +9,7 @@
 //! The plugin's modules are public (`pub mod shared/receiver/video`), so the
 //! test drives the real types rather than a re-compilation.
 
-#![expect(
-    dead_code,
-    clippy::expect_used,
-    clippy::cognitive_complexity,
-    reason = "integration test harness"
-)]
+#![expect(dead_code, clippy::expect_used, reason = "integration test harness")]
 
 mod common;
 
@@ -26,6 +21,7 @@ use std::time::Duration;
 
 use ffmpeg::AVPixelFormat as Pix;
 use ffmpeg::sys::{AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
+use irl_core::{ObsNs, PtsNs};
 use obs::{ColorRange, ColorSpace, VideoFormat};
 use parking_lot::Mutex;
 
@@ -132,7 +128,7 @@ fn thread_with(shared: Arc<Shared>) -> (VideoThread, Arc<Recorder>, Clock) {
     let thread = VideoThread::with_sink(shared, Box::new(RecorderSink(recorder.clone())))
         .with_canvas_tick(Box::new(|| Some(16_666_667)))
         .with_render_tick(Box::new(|| None))
-        .with_clock(Box::new(move || reads.now()));
+        .with_clock(Box::new(move || ObsNs(reads.now())));
     (thread, recorder, clock)
 }
 
@@ -152,7 +148,7 @@ fn sw_frame(fmt: Pix, width: i32, height: i32) -> ffmpeg::Frame {
 fn feed(thread: &mut VideoThread, pts: i64, received_ns: u64) {
     let mut frame = sw_frame(Pix::AV_PIX_FMT_YUV420P, 64, 32);
     frame.set_pts(pts);
-    thread.pace_decoded(frame, received_ns);
+    thread.pace_decoded(frame, ObsNs(received_ns));
 }
 
 /// `AV_FRAME_FLAG_KEY`, which the safe API deliberately has no setter for
@@ -268,7 +264,7 @@ fn a_mappable_frame_lends_its_planes_to_libobs() {
     let (mut thread, recorder, _) = thread_with(shared());
     let frame = sw_frame(Pix::AV_PIX_FMT_YUV420P, 64, 32);
 
-    thread.output_frame(&frame, 1_234_567_890);
+    thread.output_frame(&frame, ObsNs(1_234_567_890));
 
     let emitted = recorder.only();
     assert_eq!(emitted.format, VideoFormat::I420.to_sys());
@@ -293,15 +289,21 @@ fn an_unmappable_frame_arrives_as_nv12_from_the_scaler() {
     let frame = sw_frame(Pix::AV_PIX_FMT_YUV444P10LE, 64, 32);
     assert_eq!(output::avpixfmt_to_obs(frame.pix_fmt()), VideoFormat::None);
 
-    thread.output_frame(&frame, 42);
+    thread.output_frame(&frame, ObsNs(42));
 
     let emitted = recorder.only();
-    assert_eq!(emitted.format, VideoFormat::Nv12.to_sys());
-    assert_eq!((emitted.width, emitted.height), (64, 32));
-    assert_eq!(emitted.timestamp, 42);
-    assert_eq!(emitted.planes.len(), 2, "Y and interleaved UV");
-    assert_eq!(emitted.planes[0].1, 64, "stride is the display width");
-    assert_eq!(emitted.planes[1].1, 64);
+    assert_eq!(
+        (
+            emitted.format,
+            emitted.width,
+            emitted.height,
+            emitted.timestamp,
+            emitted.planes.len(),
+            emitted.planes[0].1,
+            emitted.planes[1].1,
+        ),
+        (VideoFormat::Nv12.to_sys(), 64, 32, 42, 2, 64, 64),
+    );
     assert_eq!(
         emitted.planes[1].0 - emitted.planes[0].0,
         64 * 32,
@@ -317,7 +319,7 @@ fn an_unmappable_frame_arrives_as_nv12_from_the_scaler() {
     // The scratch is reused, not reallocated, for the next frame of the same
     // geometry.
     let again = sw_frame(Pix::AV_PIX_FMT_YUV444P10LE, 64, 32);
-    thread.output_frame(&again, 43);
+    thread.output_frame(&again, ObsNs(43));
     let frames = recorder.emitted();
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[1].planes[0].0, frames[0].planes[0].0);
@@ -465,7 +467,7 @@ fn a_resolution_change_re_anchors_the_video_clock() {
 
     let first = video_frame(0, true);
     assert!(intake_frame(&shared, &mut state, &first, H264).is_some());
-    shared.conn.video_ts_init.store(true, Relaxed);
+    let gen_before = shared.conn.fallback_reset_gen.load(Relaxed);
 
     let mut second = sw_frame(Pix::AV_PIX_FMT_YUV420P, 128, 64);
     second.set_pts(3_000);
@@ -473,7 +475,7 @@ fn a_resolution_change_re_anchors_the_video_clock() {
     assert!(intake_frame(&shared, &mut state, &second, H264).is_some());
 
     assert!(
-        !shared.conn.video_ts_init.load(Relaxed),
+        shared.conn.fallback_reset_gen.load(Relaxed) > gen_before,
         "the fallback clock re-anchors on a resolution change"
     );
     assert_eq!(state.last_dims(), Some((128, 64)));
@@ -594,7 +596,7 @@ fn a_queued_frame_is_transferred_paced_and_emitted() {
     queued.set_pts(5_000_000_000);
     let source_plane = queued.plane(0).unwrap().as_ptr() as usize;
     let now = clock.now();
-    thread.pace_decoded(queued, now);
+    thread.pace_decoded(queued, ObsNs(now));
 
     // With no audio mapping the video-only anchor puts the first frame at its
     // arrival, and a tick's allowance is added as the standing delay: one
@@ -622,7 +624,7 @@ fn a_future_frame_waits_instead_of_being_emitted() {
     // 200 ms into the future on the video-only anchor: the fallback anchors on
     // the first frame, so pace the *second* one forward.
     queued.set_pts(0);
-    thread.pace_decoded(queued, now);
+    thread.pace_decoded(queued, ObsNs(now));
     let now = now + TICK;
     run_at(&mut thread, &clock, now);
     assert_eq!(recorder.emitted().len(), 1, "the anchor frame goes out");
@@ -691,9 +693,10 @@ fn a_connection_end_forgets_a_frame_finished_after_it() {
         shared.video.end_connection(ConnectionEnd { clear });
         // The frame in flight: the intake counts it, and pacing it anchors
         // the fallback clock, since the disconnect took the audio mapping.
+        let gen_before = shared.conn.fallback_reset_gen.load(Relaxed);
         shared.conn.total_video_frames.fetch_add(1, Relaxed);
         feed(&mut thread, FRAME as i64, now + TICK);
-        assert!(shared.conn.video_ts_init.load(Relaxed));
+        assert!(shared.conn.video_playing.load(Relaxed));
 
         run_at(&mut thread, &clock, now + 2 * TICK);
         assert_eq!(
@@ -701,7 +704,11 @@ fn a_connection_end_forgets_a_frame_finished_after_it() {
             0,
             "clear={clear}"
         );
-        assert!(!shared.conn.video_ts_init.load(Relaxed), "clear={clear}");
+        assert!(
+            shared.conn.fallback_reset_gen.load(Relaxed) > gen_before,
+            "clear={clear}"
+        );
+        assert!(!shared.conn.video_playing.load(Relaxed), "clear={clear}");
         assert_eq!(thread.pacing().len(), 0, "clear={clear}");
         assert_eq!(recorder.emitted().len(), 1, "clear={clear}: nothing shown");
         assert_eq!(recorder.cleared.load(Relaxed), usize::from(clear));
@@ -718,7 +725,9 @@ fn queued_frames_reschedule_onto_the_audio_playout_offset() {
     let now = clock.now();
     {
         let mut state = shared.audio_state();
-        state.mapping.publish(now + 1_000_000_000, 10_000_000_000);
+        state
+            .mapping
+            .publish(ObsNs(now + 1_000_000_000), PtsNs(10_000_000_000));
     }
 
     feed(&mut thread, 10_000_000_000, now);
@@ -726,27 +735,29 @@ fn queued_frames_reschedule_onto_the_audio_playout_offset() {
 
     assert!(recorder.emitted().is_empty(), "due a second from now");
     let due = thread.pacing().next_due().expect("paced");
-    assert_eq!(due, now + 1_000_000_000);
+    assert_eq!(due, ObsNs(now + 1_000_000_000));
 
     // The audio side reclaims half of that latency; the queued frame must move
     // with it rather than trailing by the depth of the queue.
     {
         let mut state = shared.audio_state();
-        state.mapping.publish(now + 500_000_000, 10_000_000_000);
+        state
+            .mapping
+            .publish(ObsNs(now + 500_000_000), PtsNs(10_000_000_000));
     }
     run_at(&mut thread, &clock, now);
-    assert_eq!(thread.pacing().next_due(), Some(now + 500_000_000));
+    assert_eq!(thread.pacing().next_due(), Some(ObsNs(now + 500_000_000)));
 
     // Once the offset says "now", the frame has no margin left at all: a
     // tick's allowance is added as the standing delay, and it goes out at the
     // end of it.
     {
         let mut state = shared.audio_state();
-        state.mapping.publish(now, 10_000_000_000);
+        state.mapping.publish(ObsNs(now), PtsNs(10_000_000_000));
     }
     run_at(&mut thread, &clock, now);
     assert!(recorder.emitted().is_empty());
-    assert_eq!(thread.pacing().next_due(), Some(now + TICK));
+    assert_eq!(thread.pacing().next_due(), Some(ObsNs(now + TICK)));
     run_at(&mut thread, &clock, now + TICK);
     assert_eq!(recorder.only().timestamp, now + TICK);
 }
@@ -760,8 +771,7 @@ fn clearing_the_ts_init_mirror_re_anchors_the_fallback_clock() {
     // the epoch at `now`.
     let mut first = sw_frame(Pix::AV_PIX_FMT_YUV420P, 64, 32);
     first.set_pts(0);
-    thread.due_time(&first);
-    assert!(shared.conn.video_ts_init.load(Relaxed));
+    let _ = thread.due_time(&first);
 
     // Ten seconds further on the same epoch is way past the +500 ms drift
     // window, so it caps at now + 200 ms.
@@ -769,16 +779,17 @@ fn clearing_the_ts_init_mirror_re_anchors_the_fallback_clock() {
     second.set_pts(10_000_000_000);
     let capped = thread.due_time(&second);
 
-    // A reconnect (or a resolution change) clears the mirror; the private
-    // anchors must not survive it.
-    shared.conn.video_ts_init.store(false, Relaxed);
+    // A reconnect (or a resolution change) requests a fallback re-anchor;
+    // the private anchors must not survive it.
+    shared.conn.request_fallback_reanchor();
     let re_anchored = thread.due_time(&second);
 
     assert!(
         re_anchored < capped,
-        "re-anchored {re_anchored} should sit at ~now, before the capped {capped}"
+        "re-anchored {} should sit at ~now, before the capped {}",
+        re_anchored.as_ns(),
+        capped.as_ns(),
     );
-    assert!(shared.conn.video_ts_init.load(Relaxed));
 }
 
 #[test]
@@ -790,7 +801,7 @@ fn a_frame_is_due_where_the_audio_mapping_puts_it() {
     {
         let mut state = shared.audio_state();
         // A frame at stream PTS 0 maps two seconds into the future.
-        state.mapping.publish(now + 2_000_000_000, 1);
+        state.mapping.publish(ObsNs(now + 2_000_000_000), PtsNs(1));
     }
 
     let mut frame = sw_frame(Pix::AV_PIX_FMT_YUV420P, 64, 32);
@@ -798,9 +809,9 @@ fn a_frame_is_due_where_the_audio_mapping_puts_it() {
     let due = thread.due_time(&frame);
 
     assert!(
-        due >= now + 1_900_000_000,
+        due >= ObsNs(now + 1_900_000_000),
         "due {}ms ahead",
-        (due as i64 - now as i64) / 1_000_000
+        due.delta_ns(ObsNs(now)) / 1_000_000
     );
 }
 
@@ -831,7 +842,9 @@ fn a_disabled_keyframe_gate_passes_non_key_frames() {
 /// `buffered_end_pts_ns` plays out at OBS time `obs_end_ts_ns`.
 fn publish_mapping(shared: &Shared, obs_end_ts_ns: u64, buffered_end_pts_ns: i64) {
     let mut state = shared.audio_state();
-    state.mapping.publish(obs_end_ts_ns, buffered_end_pts_ns);
+    state
+        .mapping
+        .publish(ObsNs(obs_end_ts_ns), PtsNs(buffered_end_pts_ns));
 }
 
 /// Anchor the play head on a frame at stream PTS 10 s that arrives at the
@@ -999,8 +1012,8 @@ fn video_stops_waiting_for_audio_that_never_primes() {
 
     feed(&mut thread, 10_000_000_000 + 1_400_000_000, clock.now());
     let due = thread.pacing().next_due().expect("paced on the fallback");
-    run_at(&mut thread, &clock, due);
-    assert_eq!(recorder.only().timestamp, due);
+    run_at(&mut thread, &clock, due.as_ns());
+    assert_eq!(recorder.only().timestamp, due.as_ns());
 }
 
 /// Without an audio stream there is nothing to wait for and nothing to be in
@@ -1022,10 +1035,10 @@ fn video_without_audio_is_delayed_by_a_tick_and_anchors_on_the_fallback() {
     );
     assert_eq!(shared.conn.video_delay_ns.load(Relaxed), TICK);
     let due = thread.pacing().next_due().expect("paced");
-    assert_eq!(due, t0 + TICK);
+    assert_eq!(due, ObsNs(t0 + TICK));
 
-    run_at(&mut thread, &clock, due);
-    assert_eq!(recorder.only().timestamp, due);
+    run_at(&mut thread, &clock, due.as_ns());
+    assert_eq!(recorder.only().timestamp, due.as_ns());
 }
 
 /* ── The standing video delay ─────────────────────────────── */

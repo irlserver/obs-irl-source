@@ -6,14 +6,30 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::SpeedResampler;
 use irl_core::{
-    AudioFormat, BufferState, DrainSample, SpeedCarry, SpeedController, SpeedInputs, SpeedMode,
-    consts, dsp, timing,
+    AudioFormat, AvUs, BufferState, DrainSample, DrainWatch, LastSample, ObsNs, PtsNs, SpeedCarry,
+    SpeedController, SpeedInputs, SpeedMode, WaitGate, consts, dsp, timing,
 };
 
 use crate::audio::AudioSink;
-use crate::shared::{AudioFade, AudioState, Shared};
+use crate::shared::{AudioState, PumpReset, Shared};
 
-/// Audio-thread-owned state: speed resampler, `f32` scratch buffers, and PI controller.
+/// Audio fade / cut transition state machine (pump-private).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AudioFade {
+    #[default]
+    None,
+    /// New connection: start a full `FADE_DURATION_MS` fade-in ramp.
+    StartRampIn,
+    /// Mid-ramp across chunks.
+    RampIn { remaining: u32 },
+    /// Short post-concealment / post-cut / post-stall fade-in.
+    ShortIn,
+    /// Low-latency backlog cut: fade this chunk out, cut on the next cycle.
+    LowLatencyCutOut,
+}
+
+/// Audio-thread-owned state: speed resampler, `f32` scratch buffers, PI controller,
+/// fade state machine, concealment tail, stuck-drain watch, and prime wait gate.
 pub struct AudioPump {
     shared: Arc<Shared>,
     sink: Box<dyn AudioSink>,
@@ -21,8 +37,14 @@ pub struct AudioPump {
     speed_scratch: Vec<f32>,
     pump_scratch: Vec<f32>,
     speed: SpeedController,
-    now_ns: Box<dyn Fn() -> u64 + Send>,
-    now_us: Box<dyn Fn() -> u64 + Send>,
+    out_last: LastSample,
+    fade: AudioFade,
+    drain: DrainWatch,
+    speed_carry: SpeedCarry,
+    align_read_pending: bool,
+    hold_wait: WaitGate,
+    now_ns: Box<dyn Fn() -> ObsNs + Send>,
+    now_us: Box<dyn Fn() -> AvUs + Send>,
     idle_sleep_ms: u32,
 }
 
@@ -36,7 +58,7 @@ struct CycleCtx {
     lead_ns: u64,
     low_latency: bool,
     ll_target_ms: i32,
-    now_ns: u64,
+    now: ObsNs,
 }
 
 struct BufferSnapshot {
@@ -65,20 +87,26 @@ impl AudioPump {
             speed_scratch: Vec::new(),
             pump_scratch: Vec::new(),
             speed: SpeedController::new(),
-            now_ns: Box::new(obs::time::gettime_ns),
-            now_us: Box::new(|| ffmpeg::gettime_us() as u64),
+            out_last: LastSample::default(),
+            fade: AudioFade::None,
+            drain: DrainWatch::default(),
+            speed_carry: SpeedCarry::new(),
+            align_read_pending: false,
+            hold_wait: WaitGate::default(),
+            now_ns: Box::new(|| ObsNs(obs::time::gettime_ns())),
+            now_us: Box::new(|| AvUs(ffmpeg::gettime_us() as u64)),
             idle_sleep_ms: consts::AUDIO_PUMP_SLEEP_MS,
         }
     }
 
     #[must_use]
-    pub fn with_clock(mut self, now_ns: Box<dyn Fn() -> u64 + Send>) -> Self {
+    pub fn with_clock(mut self, now_ns: Box<dyn Fn() -> ObsNs + Send>) -> Self {
         self.now_ns = now_ns;
         self
     }
 
     #[must_use]
-    pub fn with_us_clock(mut self, now_us: Box<dyn Fn() -> u64 + Send>) -> Self {
+    pub fn with_us_clock(mut self, now_us: Box<dyn Fn() -> AvUs + Send>) -> Self {
         self.now_us = now_us;
         self
     }
@@ -98,8 +126,35 @@ impl AudioPump {
         self.pump_locked(&shared, &mut state)
     }
 
+    fn apply_pending_reset(&mut self, state: &mut AudioState) {
+        let Some(reset) = state.pending_pump_reset.take() else {
+            return;
+        };
+        match reset {
+            PumpReset::ForgetLastSample => self.out_last.forget(),
+            PumpReset::Timing => {
+                if matches!(self.fade, AudioFade::ShortIn | AudioFade::LowLatencyCutOut) {
+                    self.fade = AudioFade::None;
+                }
+                self.out_last = LastSample::default();
+                self.speed_carry.reset();
+                self.align_read_pending = false;
+                self.drain = DrainWatch::default();
+            }
+            PumpReset::Connection => {
+                self.fade = AudioFade::StartRampIn;
+                self.out_last = LastSample::default();
+                self.speed_carry.reset();
+                self.align_read_pending = false;
+                self.drain = DrainWatch::default();
+                self.hold_wait.reset();
+            }
+        }
+    }
+
     fn pump_locked(&mut self, shared: &Shared, state: &mut AudioState) -> bool {
         self.idle_sleep_ms = consts::AUDIO_PUMP_SLEEP_MS;
+        self.apply_pending_reset(state);
         let Some(BufferSnapshot {
             fmt,
             target_ms: buf_target_ms,
@@ -124,7 +179,7 @@ impl AudioPump {
             lead_ns: timing::output_lead_ns(base_samples, rate, low_latency),
             low_latency,
             ll_target_ms: timing::low_latency_cushion_ms(base_samples, rate) + state.hold_ms,
-            now_ns: (self.now_ns)(),
+            now: (self.now_ns)(),
         };
 
         let mut fill_ms = peek.map_or(0, |s| s.fill_ms);
@@ -149,7 +204,7 @@ impl AudioPump {
             return self.handle_empty_buffer(shared, state, ctx);
         };
 
-        fill_ms = apply_low_latency_cut(shared, state, fill_ms, ctx);
+        fill_ms = self.apply_low_latency_cut(shared, state.hold_ms, fill_ms, ctx);
         self.emit_real_audio(shared, state, (fill_ms, peek.fill_frames), ctx)
     }
 
@@ -163,8 +218,9 @@ impl AudioPump {
     ) -> bool {
         if let Some(next_ts) = state.clock.next_ts(ctx.fmt.rate()) {
             state.mapping.take_baseline(state.hold_ms);
-            if next_ts >= ctx.now_ns + ctx.lead_ns {
-                let until_ns = next_ts - (ctx.now_ns + ctx.lead_ns);
+            let horizon = ctx.now.add_ns(ctx.lead_ns);
+            if next_ts >= horizon {
+                let until_ns = next_ts.saturating_sub(horizon);
                 self.idle_sleep_ms = (until_ns / 1_000_000).clamp(
                     u64::from(consts::AUDIO_PUMP_SLEEP_MS),
                     u64::from(consts::AUDIO_PUMP_MAX_SLEEP_MS),
@@ -172,18 +228,19 @@ impl AudioPump {
                 return false;
             }
             let max_lag_ns = consts::AUDIO_OUT_MAX_LAG_MS as u64 * 1_000_000;
-            if ctx.now_ns.saturating_sub(next_ts) > max_lag_ns {
+            let lag_ns = ctx.now.saturating_sub(next_ts);
+            if lag_ns > max_lag_ns {
                 if ctx.low_latency && peek.is_none() {
-                    suspend_low_latency_clock(shared, state, ctx.now_ns - next_ts, (self.now_us)());
+                    self.suspend_low_latency_clock(shared, state, lag_ns, (self.now_us)());
                     return false;
                 }
                 shared.conn.audio_output_restarts.fetch_add(1, Relaxed);
                 irl_warn!(
                     "Audio output stalled {}ms; restarting output clock",
-                    (ctx.now_ns - next_ts) / 1_000_000
+                    lag_ns / 1_000_000
                 );
-                state.clock.restart(ctx.now_ns + ctx.chunk_ns);
-                set_short_fade_in(state);
+                state.clock.restart(ctx.now.add_ns(ctx.chunk_ns));
+                self.set_short_fade_in();
             }
             return true;
         }
@@ -196,11 +253,11 @@ impl AudioPump {
         let Some(peek) = peek.filter(|s| s.fill_ms >= prime_ms) else {
             return false;
         };
-        if super::hold::prime_may_wait(shared, state, ctx.now_ns) {
+        if super::hold::prime_may_wait(shared, state, &mut self.hold_wait, ctx.now) {
             return false;
         }
-        state.clock.restart(ctx.now_ns + ctx.chunk_ns);
-        state.align_read_pending = true;
+        state.clock.restart(ctx.now.add_ns(ctx.chunk_ns));
+        self.align_read_pending = true;
         irl_info!(
             "Audio output primed (fill={}ms lead={}ms rate={})",
             peek.fill_ms,
@@ -225,7 +282,7 @@ impl AudioPump {
         }
         shared.conn.audio_underruns.fetch_add(1, Relaxed);
         super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
-        set_short_fade_in(state);
+        self.set_short_fade_in();
         self.emit_concealment_silence(shared, state, ctx)
     }
 
@@ -238,11 +295,11 @@ impl AudioPump {
     ) -> bool {
         let channels = ctx.fmt.channels();
         let rate = ctx.fmt.rate();
-        let read_frames = choose_read_frames(state, buffered_frames, ctx);
+        let read_frames = self.choose_read_frames(buffered_frames, ctx);
         let read_samples = read_frames as usize * channels;
         ensure_scratch(&mut self.pump_scratch, read_samples);
 
-        let (got, chunk_pts_ns) = shared.audio_buf().as_mut().map_or((0, 0), |buf| {
+        let (got, chunk_pts) = shared.audio_buf().as_mut().map_or((0, PtsNs(0)), |buf| {
             buf.read_pts(&mut self.pump_scratch[..read_samples])
         });
         if got == 0 {
@@ -257,7 +314,7 @@ impl AudioPump {
             apply_output_speed(
                 &mut self.speed_swr,
                 &mut self.speed_scratch,
-                &mut state.speed_carry,
+                &mut self.speed_carry,
                 &self.pump_scratch[..got],
                 (in_frames, ctx.fmt, speed),
             )
@@ -276,7 +333,7 @@ impl AudioPump {
             &mut self.pump_scratch[..emit_samples]
         };
 
-        apply_fade(state, emit_buf, channels, rate);
+        apply_fade(&mut self.fade, emit_buf, channels, rate);
 
         let Some(timestamp) = state.clock.claim(frames_out, rate) else {
             return false;
@@ -286,9 +343,9 @@ impl AudioPump {
             frames_out,
             obs::SpeakerLayout::from_channels(channels as u32),
             rate,
-            timestamp,
+            timestamp.as_ns(),
         ));
-        state.out_last.remember(emit_buf, channels);
+        self.out_last.remember(emit_buf, channels);
 
         let first_mapping = !state.mapping.has_output();
         finalize_audio_output(
@@ -296,7 +353,7 @@ impl AudioPump {
             state,
             timestamp,
             frames_out,
-            (rate, chunk_pts_ns + stream_duration_ns as i64),
+            (rate, chunk_pts.add_ns(stream_duration_ns as i64)),
         );
         if used_speed {
             state
@@ -345,7 +402,7 @@ impl AudioPump {
         );
         shared.conn.set_current_speed(speed);
 
-        if let Some(report) = state.drain.observe(DrainSample {
+        if let Some(report) = self.drain.observe(DrainSample {
             fill_ms,
             target_ms,
             speed,
@@ -377,9 +434,9 @@ Video stays in sync with it; check the sender's frame rate and clock",
         let samples = frames as usize * channels;
         ensure_scratch(&mut self.pump_scratch, samples);
 
-        let last = state.out_last;
+        let last = self.out_last;
         dsp::shape_silence_from_last(&mut self.pump_scratch[..samples], channels, rate, &last);
-        state.out_last.forget();
+        self.out_last.forget();
 
         let Some(timestamp) = state.clock.claim(frames, rate) else {
             return false;
@@ -389,11 +446,87 @@ Video stays in sync with it; check the sender's frame rate and clock",
             frames,
             obs::SpeakerLayout::from_channels(channels as u32),
             rate,
-            timestamp,
+            timestamp.as_ns(),
         ));
-        let pts_end_ns = state.mapping.pts_end_ns();
-        finalize_audio_output(shared, state, timestamp, frames, (rate, pts_end_ns));
+        let pts_end = state.mapping.pts_end();
+        finalize_audio_output(shared, state, timestamp, frames, (rate, pts_end));
         true
+    }
+
+    fn set_short_fade_in(&mut self) {
+        if !matches!(self.fade, AudioFade::StartRampIn | AudioFade::RampIn { .. }) {
+            self.fade = AudioFade::ShortIn;
+        }
+    }
+
+    fn suspend_low_latency_clock(
+        &mut self,
+        shared: &Shared,
+        state: &mut AudioState,
+        lag_ns: u64,
+        now_us: AvUs,
+    ) {
+        state.clock.stand_down();
+        state.mapping.clear();
+        self.set_short_fade_in();
+        shared.conn.audio_underruns.fetch_add(1, Relaxed);
+        super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
+        irl_warn!(
+            "Low-latency audio input empty for {}ms; suspending output clock until audio resumes",
+            lag_ns / 1_000_000
+        );
+    }
+
+    fn apply_low_latency_cut(
+        &mut self,
+        shared: &Shared,
+        hold_ms: i32,
+        mut fill_ms: i32,
+        ctx: CycleCtx,
+    ) -> i32 {
+        if self.fade == AudioFade::LowLatencyCutOut {
+            let chunk_ms = (ctx.chunk_ns / 1_000_000) as i32;
+            let keep_ms = ctx.ll_target_ms + chunk_ms;
+            let (trimmed, post) = shared
+                .audio_buf()
+                .as_mut()
+                .map_or((0, None), |buf| buf.trim_to_keep_ms(keep_ms, 1));
+            if trimmed > 0 {
+                shared
+                    .conn
+                    .audible_skipped_chunks
+                    .fetch_add(trimmed as u64, Relaxed);
+                let post_ms = post.map_or(0, |s| s.fill_ms);
+                irl_warn!(
+                    "Low-latency audio: skipped {}ms of backlog to keep latency down (fill {}ms, now {}ms)",
+                    fill_ms - post_ms,
+                    fill_ms,
+                    post_ms
+                );
+                fill_ms = post_ms;
+            }
+            self.fade = AudioFade::ShortIn;
+        } else if ctx.low_latency && fill_ms > consts::AUDIO_LL_MAX_FILL_MS + hold_ms {
+            self.fade = AudioFade::LowLatencyCutOut;
+        }
+        fill_ms
+    }
+
+    fn choose_read_frames(&mut self, buffered_frames: i64, ctx: CycleCtx) -> i32 {
+        if !self.align_read_pending || ctx.low_latency {
+            return ctx.base_samples;
+        }
+        self.align_read_pending = false;
+        let target_frames = i64::from(ctx.buf_target_ms) * i64::from(ctx.fmt.rate()) / 1000;
+        let aligned =
+            timing::aligning_read_frames(buffered_frames, target_frames, ctx.base_samples);
+        if aligned != ctx.base_samples {
+            irl_debug!(
+                "Aligning audio read to the target: {aligned} frames instead of {}",
+                ctx.base_samples
+            );
+        }
+        aligned
     }
 }
 
@@ -407,73 +540,14 @@ fn snapshot_buffer(shared: &Shared) -> Option<BufferSnapshot> {
     })
 }
 
-fn set_short_fade_in(state: &mut AudioState) {
-    if !matches!(
-        state.fade,
-        AudioFade::StartRampIn | AudioFade::RampIn { .. }
-    ) {
-        state.fade = AudioFade::ShortIn;
-    }
-}
-
-fn apply_low_latency_cut(
-    shared: &Shared,
-    state: &mut AudioState,
-    mut fill_ms: i32,
-    ctx: CycleCtx,
-) -> i32 {
-    if state.fade == AudioFade::LowLatencyCutOut {
-        let chunk_ms = (ctx.chunk_ns / 1_000_000) as i32;
-        let keep_ms = ctx.ll_target_ms + chunk_ms;
-        let (trimmed, post) = shared
-            .audio_buf()
-            .as_mut()
-            .map_or((0, None), |buf| buf.trim_to_keep_ms(keep_ms, 1));
-        if trimmed > 0 {
-            shared
-                .conn
-                .audible_skipped_chunks
-                .fetch_add(trimmed as u64, Relaxed);
-            let post_ms = post.map_or(0, |s| s.fill_ms);
-            irl_warn!(
-                "Low-latency audio: skipped {}ms of backlog to keep latency down (fill {}ms, now {}ms)",
-                fill_ms - post_ms,
-                fill_ms,
-                post_ms
-            );
-            fill_ms = post_ms;
-        }
-        state.fade = AudioFade::ShortIn;
-    } else if ctx.low_latency && fill_ms > consts::AUDIO_LL_MAX_FILL_MS + state.hold_ms {
-        state.fade = AudioFade::LowLatencyCutOut;
-    }
-    fill_ms
-}
-
-fn choose_read_frames(state: &mut AudioState, buffered_frames: i64, ctx: CycleCtx) -> i32 {
-    if !state.align_read_pending || ctx.low_latency {
-        return ctx.base_samples;
-    }
-    state.align_read_pending = false;
-    let target_frames = i64::from(ctx.buf_target_ms) * i64::from(ctx.fmt.rate()) / 1000;
-    let aligned = timing::aligning_read_frames(buffered_frames, target_frames, ctx.base_samples);
-    if aligned != ctx.base_samples {
-        irl_debug!(
-            "Aligning audio read to the target: {aligned} frames instead of {}",
-            ctx.base_samples
-        );
-    }
-    aligned
-}
-
-fn apply_fade(state: &mut AudioState, pcm: &mut [f32], channels: usize, rate: u32) {
+fn apply_fade(fade: &mut AudioFade, pcm: &mut [f32], channels: usize, rate: u32) {
     let total = rate * consts::FADE_DURATION_MS as u32 / 1000;
-    match state.fade {
+    match *fade {
         AudioFade::None => {}
         AudioFade::LowLatencyCutOut => dsp::apply_fade_out(pcm, channels, rate),
         AudioFade::StartRampIn => {
             let rem = dsp::apply_fade_in_ramp(pcm, channels, total, total);
-            state.fade = if rem > 0 {
+            *fade = if rem > 0 {
                 AudioFade::RampIn { remaining: rem }
             } else {
                 AudioFade::None
@@ -481,7 +555,7 @@ fn apply_fade(state: &mut AudioState, pcm: &mut [f32], channels: usize, rate: u3
         }
         AudioFade::RampIn { remaining } => {
             let rem = dsp::apply_fade_in_ramp(pcm, channels, remaining, total);
-            state.fade = if rem > 0 {
+            *fade = if rem > 0 {
                 AudioFade::RampIn { remaining: rem }
             } else {
                 AudioFade::None
@@ -489,7 +563,7 @@ fn apply_fade(state: &mut AudioState, pcm: &mut [f32], channels: usize, rate: u3
         }
         AudioFade::ShortIn => {
             dsp::apply_fade_in(pcm, channels, rate);
-            state.fade = AudioFade::None;
+            *fade = AudioFade::None;
         }
     }
 }
@@ -520,18 +594,6 @@ fn apply_output_speed(
         .convert(&mut scratch[..need], max_out, input, in_frames)
         .ok()?;
     (got > 0).then_some(got)
-}
-
-fn suspend_low_latency_clock(shared: &Shared, state: &mut AudioState, lag_ns: u64, now_us: u64) {
-    state.clock.stand_down();
-    state.mapping.clear();
-    set_short_fade_in(state);
-    shared.conn.audio_underruns.fetch_add(1, Relaxed);
-    super::mark_audio_recovery(state, now_us, consts::AUDIO_RECOVERY_HOLD_US);
-    irl_warn!(
-        "Low-latency audio input empty for {}ms; suspending output clock until audio resumes",
-        lag_ns / 1_000_000
-    );
 }
 
 fn maybe_trim_hidden_backlog(
@@ -575,12 +637,12 @@ fn maybe_trim_hidden_backlog(
 fn finalize_audio_output(
     shared: &Shared,
     state: &mut AudioState,
-    timestamp: u64,
+    timestamp: ObsNs,
     frames: u32,
-    (rate, pts_end_ns): (u32, i64),
+    (rate, pts_end): (u32, PtsNs),
 ) {
-    let obs_end_ns = timestamp + timing::frames_to_ns(u64::from(frames), rate);
-    state.mapping.publish(obs_end_ns, pts_end_ns);
+    let obs_end = timestamp.add_ns(timing::frames_to_ns(u64::from(frames), rate));
+    state.mapping.publish(obs_end, pts_end);
     shared.conn.total_audio_frames.fetch_add(1, Relaxed);
 }
 

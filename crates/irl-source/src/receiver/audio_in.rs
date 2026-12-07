@@ -3,16 +3,19 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::{AVSampleFormat, AudioResampler, Rational};
-use irl_core::{AudioBuffer, AudioFormat, LastSample, PtsAction, PtsRepair, consts, dsp, timing};
+use irl_core::{
+    AudioBuffer, AudioFormat, AvUs, LastSample, ObsNs, PtsAction, PtsNs, PtsRepair, consts, dsp,
+    timing,
+};
 
 use crate::receiver::ReceiverFlags;
-use crate::shared::Shared;
+use crate::shared::{PumpReset, Shared};
 
 /// Timestamp metadata travelling with one decoded audio frame.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioFrameMeta {
     pub tb: Rational,
-    pub received_ns: u64,
+    pub received: ObsNs,
 }
 
 /// Receiver-thread audio intake: resampler, `f32` scratch, PTS repair, and last sample.
@@ -92,16 +95,20 @@ impl AudioIntake {
             &slice[..sample_count.min(slice.len())]
         };
 
-        let frame_pts_ns = ffmpeg::rescale_q(verdict.corrected_pts, pts_tb, ffmpeg::NS_TIME_BASE);
+        let frame_pts = PtsNs(ffmpeg::rescale_q(
+            verdict.corrected_pts,
+            pts_tb,
+            ffmpeg::NS_TIME_BASE,
+        ));
         if let Some(buf) = shared.audio_buf().as_mut() {
-            buf.write_pts(pcm, frame_pts_ns);
+            buf.write_pts(pcm, frame_pts);
         }
         self.last_sample.remember(pcm, fmt.channels());
 
         let mut state = shared.audio_state();
-        state.latest_audio_stream_pts_ns = Some(frame_pts_ns);
+        state.latest_audio_stream_pts = Some(frame_pts);
         state.decoded_frame_samples = out_samples;
-        crate::audio::hold::observe_audio_frame(shared, &mut state, meta.received_ns, frame_pts_ns);
+        crate::audio::hold::observe_audio_frame(shared, &mut state, meta.received, frame_pts);
     }
 
     fn dispatch_pts_action(
@@ -124,7 +131,7 @@ impl AudioIntake {
                 crate::audio::reset_stream_timing_state(shared, &mut state);
                 crate::audio::mark_audio_recovery(
                     &mut state,
-                    ffmpeg::gettime_us() as u64,
+                    AvUs(ffmpeg::gettime_us() as u64),
                     consts::AUDIO_RECOVERY_HOLD_US,
                 );
                 drop(state);
@@ -224,11 +231,13 @@ impl AudioIntake {
             &last,
         );
 
-        let silence_pts_ns = (ffmpeg::rescale_q(corrected_pts, pts_tb, ffmpeg::NS_TIME_BASE)
-            - i64::from(silence_ms) * 1_000_000)
-            .max(0);
+        let silence_pts = PtsNs(
+            (ffmpeg::rescale_q(corrected_pts, pts_tb, ffmpeg::NS_TIME_BASE)
+                - i64::from(silence_ms) * 1_000_000)
+                .max(0),
+        );
         shared.audio_buf().as_mut().is_some_and(|buf| {
-            buf.write_pts(&self.scratch[..silence_samples], silence_pts_ns);
+            buf.write_pts(&self.scratch[..silence_samples], silence_pts);
             true
         })
     }
@@ -290,9 +299,9 @@ fn ensure_buffer_format(shared: &Shared, fmt: AudioFormat) {
     drop(guard);
 
     state.clock.stand_down();
-    state.out_last.forget();
+    state.request_pump_reset(PumpReset::ForgetLastSample);
     state.mapping.clear();
-    state.latest_audio_stream_pts_ns = None;
+    state.latest_audio_stream_pts = None;
     state.startup_warmup_remaining_ms = consts::STARTUP_AUDIO_WARMUP_MS;
 }
 

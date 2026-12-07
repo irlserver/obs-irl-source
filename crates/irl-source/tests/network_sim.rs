@@ -23,7 +23,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use irl_core::consts;
+use irl_core::{AvUs, ObsNs, PtsNs, consts};
 use obs_irl_source::audio::AudioPump;
 use obs_irl_source::audio::hold;
 use obs_irl_source::config::Config;
@@ -100,8 +100,8 @@ impl Sim {
             let ns = Arc::clone(&clock);
             let us = Arc::clone(&clock);
             AudioPump::with_sink(Arc::clone(&shared), Box::new(audio_out.clone()))
-                .with_clock(Box::new(move || ns.load(Relaxed)))
-                .with_us_clock(Box::new(move || us.load(Relaxed) / 1000))
+                .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
+                .with_us_clock(Box::new(move || AvUs(us.load(Relaxed) / 1000)))
         };
 
         let flags = ReceiverFlags::default();
@@ -169,8 +169,8 @@ impl Sim {
         let pts = self.delivered.last().expect("audio delivered") - skew;
         let state = self.shared.audio_state();
         assert!(state.mapping.has_output(), "audio has not primed");
-        let due = state.mapping.map(pts).expect("a published mapping");
-        (due as i64 - self.now_ns() as i64) / 1_000_000
+        let due = state.mapping.map(PtsNs(pts)).expect("a published mapping");
+        due.delta_ns(ObsNs(self.now_ns())) / 1_000_000
     }
 
     fn now_ns(&self) -> u64 {
@@ -208,12 +208,16 @@ impl Sim {
                     &frame,
                     AudioFrameMeta {
                         tb: ffmpeg::NS_TIME_BASE,
-                        received_ns: now,
+                        received: ObsNs(now),
                     },
                 );
                 self.delivered.push(pts);
                 if let Some(skew) = self.video_skew_ns {
-                    hold::observe_video_packet(&self.shared, self.now_ns(), pts - skew);
+                    hold::observe_video_packet(
+                        &self.shared,
+                        ObsNs(self.now_ns()),
+                        PtsNs(pts - skew),
+                    );
                 }
             }
         }
