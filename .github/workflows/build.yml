@@ -120,6 +120,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check deadlocks feature
+        run: cargo check -p irl-source --features deadlocks
+
       # Formatting, spelling and the TLS provider are checked once, on Linux:
       # they read the tree, not the platform, so running them per platform only
       # buys three copies of the same failure. `make style` fixes the first two
@@ -235,7 +238,7 @@ jobs:
       - name: Test
         shell: cmd
         run: |
-          cargo test -p irl-core -p irl-ffmpeg
+          cargo test -p irl-core -p irl-ffmpeg -p irl-provider
           cargo test -p obs --test sleep
 
       - name: Verify isolation
@@ -362,10 +365,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check deadlocks feature
+        run: cargo check -p irl-source --features deadlocks
+
       # As on Windows: the libobs-touching test binaries need a libobs to
       # resolve against at load time, and there is none on this runner.
       - name: Test
-        run: cargo test -p irl-core -p irl-ffmpeg
+        run: cargo test -p irl-core -p irl-ffmpeg -p irl-provider
 
       - name: Verify isolation
         run: ./scripts/verify-plugin.sh target/release/libobs_irl_source.dylib

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use ffmpeg::{AVPixelFormat, Frame, FramePool, Scaler};
 use irl_core::pacing::{DueVerdict, PacingQueue};
-use irl_core::{DelayRaise, DelayRelax, FrameArrival, VideoDelay, WaitGate, WaitStatus, consts};
+use irl_core::{
+    DelayRaise, DelayRelax, FrameArrival, ObsNs, PtsNs, VideoDelay, WaitGate, WaitStatus, consts,
+};
 
 use crate::shared::{ConnectionEnd, Shared, TimedPacket, VideoDecoder, VideoMsg};
 use crate::video::VideoSink;
@@ -16,9 +18,9 @@ use crate::video::intake::{self, DecodeState};
 /// A decoded frame waiting for its due time.
 pub struct Paced {
     frame: Frame,
-    pts_ns: i64,
-    received_ns: u64,
-    base_ns: u64,
+    pts: PtsNs,
+    received: ObsNs,
+    base: ObsNs,
 }
 
 impl Paced {
@@ -27,13 +29,12 @@ impl Paced {
         &self.frame
     }
 
-    #[must_use]
-    pub fn received_ns(&self) -> u64 {
-        self.received_ns
+    pub fn received(&self) -> ObsNs {
+        self.received
     }
 
     fn offset_ns(&self) -> i64 {
-        self.base_ns as i64 - self.pts_ns
+        self.base.offset_from_pts(self.pts)
     }
 }
 
@@ -43,13 +44,13 @@ pub type DecodeStub = Box<dyn FnMut(&TimedPacket) -> Option<Frame> + Send>;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CachedOffset {
     pub offset_ns: i64,
-    pub at_ns: u64,
+    pub at: ObsNs,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FallbackAnchor {
-    pub sys_base: u64,
-    pub pts_base: i64,
+    pub sys_base: ObsNs,
+    pub pts_base: PtsNs,
 }
 
 pub(crate) enum TransferPool {
@@ -64,8 +65,8 @@ enum PlayHead {
     },
     Anchored {
         last_frame: Paced,
-        handed_until_ns: u64,
-        queued_through_ns: u64,
+        handed_until: ObsNs,
+        queued_through: ObsNs,
     },
 }
 
@@ -83,7 +84,7 @@ impl PlayHead {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct HandedSinceTick {
-    tick_ns: u64,
+    tick: ObsNs,
     frames: u32,
 }
 
@@ -108,16 +109,16 @@ pub struct VideoThread {
     pub(crate) scaler: Option<Scaler>,
     pub(crate) sws_src: Option<(i32, i32, AVPixelFormat)>,
     pub(crate) nv12_scratch: Vec<u8>,
-    pub(crate) fallback_anchor: Option<FallbackAnchor>,
+    pub(crate) fallback_anchor: Option<(u64, FallbackAnchor)>,
     play_head: PlayHead,
     handed_since_tick: HandedSinceTick,
     pub(crate) delay: VideoDelay,
     offset_ns: Option<i64>,
     floor_moved: bool,
     delay_banner: DelayBanner,
-    now_ns: Box<dyn Fn() -> u64 + Send>,
+    now_ns: Box<dyn Fn() -> ObsNs + Send>,
     canvas_tick_ns: Box<dyn Fn() -> Option<u64> + Send>,
-    render_tick_ns: Box<dyn Fn() -> Option<u64> + Send>,
+    render_tick_ns: Box<dyn Fn() -> Option<ObsNs> + Send>,
     pub(crate) sink: Box<dyn VideoSink>,
 }
 
@@ -154,9 +155,9 @@ impl VideoThread {
             offset_ns: None,
             floor_moved: false,
             delay_banner: DelayBanner::Hidden,
-            now_ns: Box::new(obs::time::gettime_ns),
+            now_ns: Box::new(|| ObsNs(obs::time::gettime_ns())),
             canvas_tick_ns: Box::new(obs::time::canvas_frame_interval_ns),
-            render_tick_ns: Box::new(obs::time::video_frame_time_ns),
+            render_tick_ns: Box::new(|| obs::time::video_frame_time_ns().map(ObsNs)),
             sink,
         }
     }
@@ -252,7 +253,7 @@ impl VideoThread {
             ));
         }
         for frame in produced.drain(..) {
-            self.pace_decoded(frame, packet.received_ns);
+            self.pace_decoded(frame, packet.received);
         }
         self.decoded = produced;
     }
@@ -261,8 +262,10 @@ impl VideoThread {
         self.decoder = None;
         self.state.reset();
         self.pacing.drain();
+        self.fallback_anchor = None;
         self.shared.conn.total_video_frames.store(0, Relaxed);
-        self.shared.conn.video_ts_init.store(false, Relaxed);
+        self.shared.conn.request_fallback_reanchor();
+        self.shared.conn.video_playing.store(false, Relaxed);
         if !end.clear {
             return;
         }
@@ -283,33 +286,33 @@ impl VideoThread {
     }
 
     /// Transfer a decoded frame to system memory and enqueue it for pacing.
-    pub fn pace_decoded(&mut self, frame: Frame, received_ns: u64) {
+    pub fn pace_decoded(&mut self, frame: Frame, received: ObsNs) {
         let sysmem = self.to_sysmem(&frame);
-        let base_ns = sysmem.as_ref().map_or(0, |f| self.base_due(f));
+        let base = sysmem.as_ref().map_or(ObsNs(0), |f| self.base_due(f));
         drop(frame);
         let Some(f) = sysmem else { return };
 
-        let pts_ns = f.pts();
-        self.drop_older_timeline(pts_ns);
-        self.delay.note_packet(received_ns, pts_ns);
-        self.offset_ns = Some(base_ns as i64 - pts_ns);
-        let due_ns = self.delay.due_ns(pts_ns, base_ns);
+        let pts = PtsNs(f.pts());
+        self.drop_older_timeline(pts);
+        self.delay.note_packet(received, pts);
+        self.offset_ns = Some(base.offset_from_pts(pts));
+        let due = self.delay.due_ns(pts, base);
         let bytes = f.image_buffer_size().unwrap_or(0);
         self.pacing.push(
             Paced {
                 frame: f,
-                pts_ns,
-                received_ns,
-                base_ns,
+                pts,
+                received,
+                base,
             },
-            pts_ns,
+            pts,
             bytes,
-            due_ns,
+            due,
         );
     }
 
-    fn drop_older_timeline(&mut self, pts_ns: i64) {
-        let dropped = self.pacing.drop_older_timeline(pts_ns);
+    fn drop_older_timeline(&mut self, pts: PtsNs) {
+        let dropped = self.pacing.drop_older_timeline(pts);
         if dropped > 0 {
             irl_info!(
                 "Video timestamps jumped back to a new timeline; dropped {dropped} queued frame(s) of the old one"
@@ -324,26 +327,26 @@ impl VideoThread {
             self.offset_ns = offset_ns;
         }
         let delay = &self.delay;
-        self.pacing.reschedule(|pts_ns, paced| {
+        self.pacing.reschedule(|pts, paced| {
             if let Some(offset_ns) = offset_ns {
-                paced.base_ns = (pts_ns + offset_ns).max(0) as u64;
+                paced.base = pts.with_offset(offset_ns);
             }
-            delay.due_ns(pts_ns, paced.base_ns)
+            delay.due_ns(pts, paced.base)
         });
     }
 
-    fn tend_floor(&mut self, now_ns: u64) {
+    fn tend_floor(&mut self, now: ObsNs) {
         let Some(offset_ns) = self.offset_ns else {
             return;
         };
         let mut moved = false;
-        if let Some(step) = self.delay.ramp(now_ns, self.delay_ramp_rate(), offset_ns) {
+        if let Some(step) = self.delay.ramp(now, self.delay_ramp_rate(), offset_ns) {
             moved = true;
             if step.done {
                 irl_info!("Video delay settled at {}ms", step.delay_ns / 1_000_000);
             }
         }
-        if let Some(raise) = self.delay.expire(now_ns, offset_ns, self.canvas_tick_ns()) {
+        if let Some(raise) = self.delay.expire(now, offset_ns, self.canvas_tick_ns()) {
             moved = true;
             self.announce_delay_raise(raise, false);
         }
@@ -354,18 +357,18 @@ impl VideoThread {
     }
 
     /// Emit due frames. Returns `true` if held back for libobs's render loop.
-    fn pacing_emit_due(&mut self, now_ns: u64, slack_ns: i64) -> bool {
+    fn pacing_emit_due(&mut self, now: ObsNs, slack_ns: i64) -> bool {
         let tick_ns = self.canvas_tick_ns();
         if !self.play_head.is_anchored() {
-            if self.render_stalled(now_ns) {
+            if self.render_stalled(now) {
                 return true;
             }
-            self.settle_anchor_candidate(now_ns, tick_ns);
+            self.settle_anchor_candidate(now, tick_ns);
         }
 
         loop {
             let anchored = self.play_head.is_anchored();
-            let Some(verdict) = self.pacing.due_now(now_ns, slack_ns, anchored) else {
+            let Some(verdict) = self.pacing.due_now(now, slack_ns, anchored) else {
                 return false;
             };
             if matches!(verdict, DueVerdict::Wait(_)) {
@@ -374,31 +377,31 @@ impl VideoThread {
             if !self.libobs_has_room() {
                 return true;
             }
-            let due_ns = self.pacing.next_due().unwrap_or(0);
+            let due = self.pacing.next_due().unwrap_or(ObsNs(0));
             let Some(paced) = self.pacing.pop() else {
                 return false;
             };
             if anchored {
-                self.observe_anchored_frame(&paced, now_ns, tick_ns);
-                if self.pacing.next_due().is_some_and(|next| next <= now_ns) {
+                self.observe_anchored_frame(&paced, now, tick_ns);
+                if self.pacing.next_due().is_some_and(|next| next <= now) {
                     continue;
                 }
             }
-            self.submit_paced_frame(paced, due_ns, tick_ns, verdict);
+            self.submit_paced_frame(paced, due, tick_ns, verdict);
         }
     }
 
-    fn observe_anchored_frame(&mut self, paced: &Paced, now_ns: u64, tick_ns: u64) {
+    fn observe_anchored_frame(&mut self, paced: &Paced, now: ObsNs, tick_ns: u64) {
         let offset_ns = paced.offset_ns();
-        if let Some(raise) = self.delay.note(now_ns, paced.pts_ns, offset_ns, tick_ns) {
+        if let Some(raise) = self.delay.note(now, paced.pts, offset_ns, tick_ns) {
             self.floor_moved = true;
             self.pacing_reschedule();
             self.announce_delay_raise(raise, false);
         }
         if let Some(relax) = self.delay.note_arrival(FrameArrival {
-            now_ns,
-            received_ns: paced.received_ns,
-            pts_ns: paced.pts_ns,
+            now,
+            received: paced.received,
+            pts: paced.pts,
             offset_ns,
             tick_ns,
         }) {
@@ -406,17 +409,15 @@ impl VideoThread {
         }
     }
 
-    fn submit_paced_frame(&mut self, paced: Paced, due_ns: u64, tick_ns: u64, verdict: DueVerdict) {
+    fn submit_paced_frame(&mut self, paced: Paced, due: ObsNs, tick_ns: u64, verdict: DueVerdict) {
         let raw_ts = if self.play_head.is_anchored() {
-            due_ns
+            due
         } else {
-            self.anchor_timestamp(due_ns)
+            self.anchor_timestamp(due)
         };
         let floor_ts = match &self.play_head {
-            PlayHead::Anchored {
-                handed_until_ns, ..
-            } => *handed_until_ns,
-            PlayHead::Unanchored { .. } => 0,
+            PlayHead::Anchored { handed_until, .. } => *handed_until,
+            PlayHead::Unanchored { .. } => ObsNs(0),
         };
         let timestamp = raw_ts.max(floor_ts);
         let submitted = self.output_frame(paced.frame(), timestamp);
@@ -428,19 +429,20 @@ impl VideoThread {
                 if submitted && verdict == DueVerdict::Emit {
                     self.play_head = PlayHead::Anchored {
                         last_frame: paced,
-                        handed_until_ns: timestamp,
-                        queued_through_ns: timestamp,
+                        handed_until: timestamp,
+                        queued_through: timestamp,
                     };
+                    self.shared.conn.video_playing.store(true, Relaxed);
                 }
             }
             PlayHead::Anchored {
                 last_frame,
-                handed_until_ns,
-                queued_through_ns,
+                handed_until,
+                queued_through,
             } => {
                 if submitted {
-                    *handed_until_ns = timestamp;
-                    *queued_through_ns = timestamp + tick_ns;
+                    *handed_until = timestamp;
+                    *queued_through = timestamp.add_ns(tick_ns);
                 }
                 *last_frame = paced;
             }
@@ -449,20 +451,18 @@ impl VideoThread {
 
     /// Repeat the last frame when libobs's async queue would be empty at the next tick.
     fn keep_play_head_running(&mut self, slack_ns: i64) -> bool {
-        let Some(next_tick_ns) = self.next_render_tick() else {
+        let Some(next_tick) = self.next_render_tick() else {
             return false;
         };
-        if let PlayHead::Anchored {
-            queued_through_ns, ..
-        } = &self.play_head
-            && *queued_through_ns >= next_tick_ns
+        if let PlayHead::Anchored { queued_through, .. } = &self.play_head
+            && *queued_through >= next_tick
         {
             return false;
         }
         if self
             .pacing
             .next_due()
-            .is_some_and(|due| due as i64 - slack_ns <= next_tick_ns as i64)
+            .is_some_and(|due| due.delta_ns(next_tick) <= slack_ns)
         {
             return false;
         }
@@ -471,49 +471,49 @@ impl VideoThread {
         }
         let PlayHead::Anchored {
             last_frame,
-            handed_until_ns,
-            queued_through_ns,
+            handed_until,
+            queued_through,
         } = std::mem::replace(&mut self.play_head, PlayHead::unanchored())
         else {
             return false;
         };
-        let submitted = self.output_frame(last_frame.frame(), next_tick_ns);
+        let submitted = self.output_frame(last_frame.frame(), next_tick);
         let (new_handed, new_queued) = if submitted {
             self.handed_since_tick.frames += 1;
-            (next_tick_ns, next_tick_ns + self.canvas_tick_ns())
+            (next_tick, next_tick.add_ns(self.canvas_tick_ns()))
         } else {
-            (handed_until_ns, queued_through_ns)
+            (handed_until, queued_through)
         };
         self.play_head = PlayHead::Anchored {
             last_frame,
-            handed_until_ns: new_handed,
-            queued_through_ns: new_queued,
+            handed_until: new_handed,
+            queued_through: new_queued,
         };
         false
     }
 
-    fn render_stalled(&self, now_ns: u64) -> bool {
-        (self.render_tick_ns)().is_some_and(|last_ns| now_ns >= last_ns + 2 * self.canvas_tick_ns())
+    fn render_stalled(&self, now: ObsNs) -> bool {
+        (self.render_tick_ns)().is_some_and(|last| now >= last.add_ns(2 * self.canvas_tick_ns()))
     }
 
     fn libobs_has_room(&mut self) -> bool {
-        let Some(tick_ns) = (self.render_tick_ns)() else {
+        let Some(tick) = (self.render_tick_ns)() else {
             return true;
         };
-        if tick_ns != self.handed_since_tick.tick_ns {
-            self.handed_since_tick = HandedSinceTick { tick_ns, frames: 0 };
+        if tick != self.handed_since_tick.tick {
+            self.handed_since_tick = HandedSinceTick { tick, frames: 0 };
         }
         self.handed_since_tick.frames < consts::VIDEO_FRAMES_PER_RENDER_TICK_MAX
     }
 
-    fn next_render_tick(&self) -> Option<u64> {
+    fn next_render_tick(&self) -> Option<ObsNs> {
         if !self.play_head.is_anchored() || self.shared.cfg.low_latency_audio {
             return None;
         }
-        Some((self.render_tick_ns)()? + self.canvas_tick_ns())
+        Some((self.render_tick_ns)()?.add_ns(self.canvas_tick_ns()))
     }
 
-    fn awaiting_audio_mapping(&mut self, now_ns: u64) -> bool {
+    fn awaiting_audio_mapping(&mut self, now: ObsNs) -> bool {
         if !self.shared.flags.audio_present.load(Relaxed) {
             return false;
         }
@@ -537,7 +537,7 @@ impl VideoThread {
             wait.reset();
             return false;
         }
-        match wait.poll(now_ns, expected_ms.max(0) as u64 * 1_000_000, false) {
+        match wait.poll(now, expected_ms.max(0) as u64 * 1_000_000, false) {
             WaitStatus::Wait => true,
             WaitStatus::TimedOut => {
                 irl_warn!(
@@ -549,20 +549,17 @@ impl VideoThread {
         }
     }
 
-    fn settle_anchor_candidate(&mut self, now_ns: u64, tick_ns: u64) {
+    fn settle_anchor_candidate(&mut self, now: ObsNs, tick_ns: u64) {
         let audio_present = self.shared.flags.audio_present.load(Relaxed);
         let mut dropped = 0u32;
         let mut raised: Option<DelayRaise> = None;
 
-        while let (Some(due_ns), Some(head)) = (self.pacing.next_due(), self.pacing.head()) {
-            let (received_ns, pts_ns, offset_ns) =
-                (head.received_ns, head.pts_ns, head.offset_ns());
+        while let (Some(due), Some(head)) = (self.pacing.next_due(), self.pacing.head()) {
+            let (received, pts, offset_ns) = (head.received, head.pts, head.offset_ns());
             let newest = self.pacing.len() == 1 && self.shared.video.is_empty();
-            let measurable = newest && (!audio_present || self.delay.live(now_ns));
+            let measurable = newest && (!audio_present || self.delay.live(now));
             if measurable
-                && let Some(raise) =
-                    self.delay
-                        .before_anchor(received_ns, pts_ns, offset_ns, tick_ns)
+                && let Some(raise) = self.delay.before_anchor(received, pts, offset_ns, tick_ns)
             {
                 self.floor_moved = true;
                 self.pacing_reschedule();
@@ -572,7 +569,7 @@ impl VideoThread {
                 }));
                 continue;
             }
-            let on_time = now_ns as i64 - due_ns as i64 <= tick_ns as i64;
+            let on_time = now.delta_ns(due) <= tick_ns as i64;
             if !audio_present || on_time || (newest && self.delay.at_ceiling(offset_ns)) {
                 break;
             }
@@ -684,7 +681,7 @@ impl VideoThread {
         self.floor_moved = true;
     }
 
-    pub(crate) fn now_ns(&self) -> u64 {
+    pub(crate) fn now_ns(&self) -> ObsNs {
         (self.now_ns)()
     }
 
@@ -701,8 +698,8 @@ impl VideoThread {
         lead as i64 + consts::VIDEO_PACING_SLACK_NS
     }
 
-    fn anchor_timestamp(&self, due_ns: u64) -> u64 {
-        (self.render_tick_ns)().map_or(due_ns, |last_ns| last_ns + self.canvas_tick_ns())
+    fn anchor_timestamp(&self, due: ObsNs) -> ObsNs {
+        (self.render_tick_ns)().map_or(due, |last| last.add_ns(self.canvas_tick_ns()))
     }
 
     fn publish_counters(&self) {
@@ -714,17 +711,17 @@ impl VideoThread {
         lifetime.pacing_bytes.store(self.pacing.bytes(), Relaxed);
     }
 
-    fn sleep_hint(&self, now_ns: u64, slack_ns: i64, held_for_render: bool) -> Duration {
+    fn sleep_hint(&self, now: ObsNs, slack_ns: i64, held_for_render: bool) -> Duration {
         if held_for_render {
             return Duration::from_millis(1);
         }
         let mut wait_ms = consts::VIDEO_PACING_MAX_WAIT_MS;
-        if let Some(next_tick_ns) = self.next_render_tick() {
-            let until_ns = next_tick_ns as i64 + consts::VIDEO_PACING_SLACK_NS - now_ns as i64;
+        if let Some(next_tick) = self.next_render_tick() {
+            let until_ns = next_tick.delta_ns(now) + consts::VIDEO_PACING_SLACK_NS;
             wait_ms = wait_ms.min((until_ns.max(0) / 1_000_000) as u64);
         }
-        if let Some(due_ns) = self.pacing.next_due() {
-            let until_ns = due_ns as i64 - now_ns as i64;
+        if let Some(due) = self.pacing.next_due() {
+            let until_ns = due.delta_ns(now);
             if until_ns <= slack_ns {
                 return Duration::ZERO;
             }
@@ -737,7 +734,7 @@ impl VideoThread {
     // ── Test seams ────────────────────────────────────────────
 
     #[must_use]
-    pub fn with_clock(mut self, now_ns: Box<dyn Fn() -> u64 + Send>) -> Self {
+    pub fn with_clock(mut self, now_ns: Box<dyn Fn() -> ObsNs + Send>) -> Self {
         self.now_ns = now_ns;
         self
     }
@@ -749,7 +746,7 @@ impl VideoThread {
     }
 
     #[must_use]
-    pub fn with_render_tick(mut self, tick: Box<dyn Fn() -> Option<u64> + Send>) -> Self {
+    pub fn with_render_tick(mut self, tick: Box<dyn Fn() -> Option<ObsNs> + Send>) -> Self {
         self.render_tick_ns = tick;
         self
     }

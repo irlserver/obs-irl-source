@@ -26,11 +26,6 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::cast_ptr_alignment,
-    clippy::struct_excessive_bools,
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    clippy::unused_self,
-    clippy::unnecessary_wraps,
     reason = "end-to-end A/V sync test harness"
 )]
 
@@ -41,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
-use irl_core::consts;
+use irl_core::{AvUs, ObsNs, PtsNs, consts};
 use obs_irl_source::audio::{AudioPump, AudioSink};
 use obs_irl_source::config::Config;
 use obs_irl_source::receiver::ReceiverFlags;
@@ -141,12 +136,29 @@ enum Event {
     TargetBuffer(i32),
 }
 
+/// Audio mode of a simulated stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AudioMode {
+    Buffered,
+    LowLatency,
+    VideoOnly,
+}
+
+impl AudioMode {
+    const fn has_audio(self) -> bool {
+        !matches!(self, Self::VideoOnly)
+    }
+
+    const fn is_low_latency(self) -> bool {
+        matches!(self, Self::LowLatency)
+    }
+}
+
 /// One scenario: what the sender does, and the source's settings.
 struct Scenario {
     secs: u64,
     target_ms: i32,
-    low_latency: bool,
-    audio: bool,
+    audio_mode: AudioMode,
     fps: u64,
     canvas_fps: u64,
     /// How far behind its audio the sender's video reaches the plugin, by
@@ -172,8 +184,7 @@ impl Scenario {
         Self {
             secs,
             target_ms: consts::DEFAULT_BUFFER_TARGET_MS as i32,
-            low_latency: false,
-            audio: true,
+            audio_mode: AudioMode::Buffered,
             fps: 30,
             canvas_fps: 60,
             video_lag: Box::new(|_| 0),
@@ -219,12 +230,12 @@ impl Scenario {
     }
 
     fn low_latency(mut self) -> Self {
-        self.low_latency = true;
+        self.audio_mode = AudioMode::LowLatency;
         self
     }
 
     fn video_only(mut self) -> Self {
-        self.audio = false;
+        self.audio_mode = AudioMode::VideoOnly;
         self
     }
 
@@ -294,7 +305,7 @@ impl Scenario {
         let end_ns = self.secs * SEC;
         let mut out = Vec::new();
 
-        if self.audio {
+        if self.audio_mode.has_audio() {
             let first = FIRST_PTS_NS * i64::from(RATE) / 1_000_000_000;
             let mut last_at = 0;
             for n in (first..).step_by(AUDIO_FRAMES as usize) {
@@ -460,6 +471,13 @@ impl AudioSink for AudioProbe {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShownKind {
+    Normal,
+    Anchor,
+    Repeat,
+}
+
 /// One frame libobs received.
 #[derive(Clone, Copy, Debug)]
 struct Shown {
@@ -469,13 +487,18 @@ struct Shown {
     /// The render tick that took it up; `None` if libobs dropped it, or the
     /// run ended first.
     displayed_ns: Option<u64>,
-    /// Whether this frame anchored the play head.
-    anchor: bool,
-    /// The same picture as the frame before it.
-    repeat: bool,
+    kind: ShownKind,
 }
 
 impl Shown {
+    fn is_anchor(&self) -> bool {
+        self.kind == ShownKind::Anchor
+    }
+
+    fn is_repeat(&self) -> bool {
+        self.kind == ShownKind::Repeat
+    }
+
     fn late_ns(&self) -> i64 {
         self.handed_ns as i64 - self.timestamp as i64
     }
@@ -563,7 +586,7 @@ impl VideoOut {
                 let frame = &mut self.shown[index];
                 frame.displayed_ns = Some(sys_ns);
                 if self.last_frame_ts == 0 {
-                    frame.anchor = true;
+                    frame.kind = ShownKind::Anchor;
                     self.last_frame_ts = frame.timestamp;
                 }
             }
@@ -651,14 +674,17 @@ impl VideoSink for VideoProbe {
         let handed_ns = self.clock.load(Relaxed);
         let mut out = self.out.lock();
         out.tick_to(handed_ns, self.tick_ns);
-        let repeat = out.shown.last().is_some_and(|last| last.pts_ns == pts);
+        let kind = if out.shown.last().is_some_and(|last| last.pts_ns == pts) {
+            ShownKind::Repeat
+        } else {
+            ShownKind::Normal
+        };
         out.cache_video(Shown {
             pts_ns: pts,
             timestamp: raw.timestamp,
             handed_ns,
             displayed_ns: None,
-            anchor: false,
-            repeat,
+            kind,
         });
     }
 
@@ -672,18 +698,18 @@ impl VideoSink for VideoProbe {
 
 /// The decoder stand-in: a small I420 keyframe carrying the packet's PTS in
 /// its first luma bytes.
-fn stub_decode(packet: &TimedPacket) -> Option<ffmpeg::Frame> {
+fn stub_decode(packet: &TimedPacket) -> ffmpeg::Frame {
     let mut frame = ffmpeg::Frame::alloc_video(ffmpeg::AVPixelFormat::AV_PIX_FMT_YUV420P, 64, 32)
         .expect("alloc");
-    frame.set_pts(packet.pts_ns);
+    frame.set_pts(packet.pts.as_ns());
     // SAFETY: a freshly allocated 64x32 I420 frame owns a luma plane of at
     // least 64 * 32 bytes, and its flags are a plain field.
     unsafe {
         let raw = frame.as_mut_ptr();
         (*raw).flags |= ffmpeg::sys::AV_FRAME_FLAG_KEY;
-        std::ptr::write_unaligned((*raw).data[0].cast::<i64>(), packet.pts_ns);
+        std::ptr::write_unaligned((*raw).data[0].cast::<i64>(), packet.pts.as_ns());
     }
-    Some(frame)
+    frame
 }
 
 // ── The simulated plugin ──────────────────────────────────────
@@ -714,11 +740,15 @@ struct Sim {
 
 impl Sim {
     fn new(scenario: &Scenario) -> Self {
+        let low_latency = scenario.audio_mode.is_low_latency();
         let shared = common::shared(
-            common::stream_config(scenario.low_latency),
+            common::stream_config(low_latency),
             common::hot_values(scenario.target_ms),
         );
-        shared.flags.audio_present.store(scenario.audio, Relaxed);
+        shared
+            .flags
+            .audio_present
+            .store(scenario.audio_mode.has_audio(), Relaxed);
         shared.flags.video_present.store(true, Relaxed);
 
         let clock = Arc::new(AtomicU64::new(START_NS));
@@ -727,12 +757,12 @@ impl Sim {
             let ns = Arc::clone(&clock);
             let us = Arc::clone(&clock);
             AudioPump::with_sink(Arc::clone(&shared), Box::new(audio_out.clone()))
-                .with_clock(Box::new(move || ns.load(Relaxed)))
-                .with_us_clock(Box::new(move || us.load(Relaxed) / 1000))
+                .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
+                .with_us_clock(Box::new(move || AvUs(us.load(Relaxed) / 1000)))
         };
 
         let video_out = Arc::new(Mutex::new(VideoOut {
-            unbuffered: scenario.low_latency,
+            unbuffered: low_latency,
             stall: scenario.render_stall,
             ..VideoOut::default()
         }));
@@ -747,25 +777,24 @@ impl Sim {
             let ns = Arc::clone(&clock);
             let render = Arc::clone(&clock);
             VideoThread::with_sink(Arc::clone(&shared), Box::new(sink))
-                .with_clock(Box::new(move || ns.load(Relaxed)))
+                .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
                 .with_canvas_tick(Box::new(move || Some(tick)))
                 .with_render_tick(Box::new(move || {
-                    Some(last_render_tick(render.load(Relaxed), tick, stall))
+                    Some(ObsNs(last_render_tick(render.load(Relaxed), tick, stall)))
                 }))
-                .with_decode_stub(Box::new(stub_decode))
+                .with_decode_stub(Box::new(|pkt| Some(stub_decode(pkt))))
         };
 
         let mut intake = AudioIntake::default();
         intake.init_pts_repair(ffmpeg::NS_TIME_BASE);
+        let mut flags = ReceiverFlags::default();
+        flags.has_video_stream = true;
 
         Self {
             clock,
             shared,
             intake,
-            flags: ReceiverFlags {
-                has_video_stream: true,
-                ..Default::default()
-            },
+            flags,
             pump,
             video,
             audio_out,
@@ -794,18 +823,18 @@ impl Sim {
                     &frame,
                     AudioFrameMeta {
                         tb: ffmpeg::NS_TIME_BASE,
-                        received_ns: now,
+                        received: ObsNs(now),
                     },
                 );
             }
             Media::Video(pts) => {
-                note_video_arrival(&self.shared, now, pts, Some(pts));
+                note_video_arrival(&self.shared, ObsNs(now), PtsNs(pts), Some(PtsNs(pts)));
                 self.shared.video.push_packet(
                     TimedPacket {
                         packet: ffmpeg::Packet::new().unwrap(),
-                        pts_ns: pts,
+                        pts: PtsNs(pts),
                         bytes: 4096,
-                        received_ns: now,
+                        received: ObsNs(now),
                     },
                     &self.shared.lifetime,
                 );
@@ -844,77 +873,46 @@ impl Sim {
         }
     }
 
-    /// Run the three threads against the sender, each woken when it would
-    /// be: the receiver as packets arrive, the audio thread when its pump
-    /// says, the video thread when its pacing sleep ends, a packet lands with
-    /// room to decode it, or audio publishes its first mapping.
-    fn run(mut self, scenario: &Scenario) -> Report {
-        let arrivals = scenario.arrivals();
-        let end_ns = START_NS + scenario.secs * SEC;
-        let mut next_arrival = 0;
-        let mut next_event = 0;
-        let mut pump_wake = START_NS;
-        let mut video_wake = START_NS;
-        let mut next_sample = START_NS;
-        let mut mapped = false;
-        let mut stats = Vec::new();
-
-        while self.now() < end_ns {
-            let now = self.now();
-
-            while let Some((at, event)) = scenario.events.get(next_event) {
-                if START_NS + at > now {
-                    break;
-                }
-                self.apply(event);
-                next_event += 1;
+    fn run_video_until_idle(&mut self, now: u64) -> u64 {
+        let mut spins = 0;
+        loop {
+            let wait = self.video.run_once();
+            let has_work = self.shared.video.has_work(self.video.pacing().has_room());
+            if !wait.is_zero() && !has_work {
+                return now + wait.as_nanos() as u64;
             }
-
-            while let Some(arrival) = arrivals.get(next_arrival) {
-                if arrival.at_ns > now {
-                    break;
-                }
-                self.receive(arrival.media);
-                next_arrival += 1;
-            }
-
-            if now >= pump_wake {
-                while self.pump.pump_once() {}
-                pump_wake = now + u64::from(self.pump.idle_sleep_ms()) * MS;
-            }
-
-            let published = self.shared.audio_state().mapping.is_published();
-            let woken = published && !mapped;
-            mapped = published;
-            let has_work = |sim: &Self| sim.shared.video.has_work(sim.video.pacing().has_room());
-            if now >= video_wake || woken || has_work(&self) {
-                let mut spins = 0;
-                loop {
-                    let wait = self.video.run_once();
-                    if !wait.is_zero() && !has_work(&self) {
-                        video_wake = now + wait.as_nanos() as u64;
-                        break;
-                    }
-                    spins += 1;
-                    assert!(spins < 1000, "the video thread spins at {}s", secs(now));
-                }
-            }
-
-            if now >= next_sample {
-                stats.push(self.stats());
-                next_sample = now + 100 * MS;
-            }
-
-            let mut next = pump_wake.min(video_wake).min(next_sample).min(end_ns);
-            if let Some(arrival) = arrivals.get(next_arrival) {
-                next = next.min(arrival.at_ns);
-            }
-            if let Some((at, _)) = scenario.events.get(next_event) {
-                next = next.min(START_NS + at);
-            }
-            self.clock.store(next.max(now + 1), Relaxed);
+            spins += 1;
+            assert!(spins < 1000, "the video thread spins at {}s", secs(now));
         }
+    }
 
+    fn step_workers(
+        &mut self,
+        now: u64,
+        pump_wake: &mut u64,
+        video_wake: &mut u64,
+        mapped: &mut bool,
+    ) {
+        if now >= *pump_wake {
+            while self.pump.pump_once() {}
+            *pump_wake = now + u64::from(self.pump.idle_sleep_ms()) * MS;
+        }
+        let published = self.shared.audio_state().mapping.is_published();
+        let woken = published && !*mapped;
+        *mapped = published;
+        let has_work = self.shared.video.has_work(self.video.pacing().has_room());
+        if now >= *video_wake || woken || has_work {
+            *video_wake = self.run_video_until_idle(now);
+        }
+    }
+
+    fn finish_report(
+        self,
+        scenario: &Scenario,
+        arrivals: &[Arrival],
+        stats: Vec<StatSample>,
+    ) -> Report {
+        let end_ns = START_NS + scenario.secs * SEC;
         let (shown, play_head_lag_ns, overflows) = {
             let mut out = self.video_out.lock();
             out.tick_to(end_ns, scenario.canvas_tick_ns());
@@ -924,8 +922,6 @@ impl Sim {
             .iter()
             .filter(|a| matches!(a.media, Media::Video(_)))
             .count();
-        // Only real audio played straight carries a readable timeline; fades
-        // and concealment are left out, so what remains is in content order.
         let played = self
             .audio_out
             .0
@@ -947,6 +943,57 @@ impl Sim {
             restarts: self.shared.conn.audio_output_restarts.load(Relaxed),
             audible_skipped: self.shared.conn.audible_skipped_chunks.load(Relaxed),
         }
+    }
+
+    /// Run the three threads against the sender, each woken when it would
+    /// be: the receiver as packets arrive, the audio thread when its pump
+    /// says, the video thread when its pacing sleep ends, a packet lands with
+    /// room to decode it, or audio publishes its first mapping.
+    fn run(mut self, scenario: &Scenario) -> Report {
+        let arrivals = scenario.arrivals();
+        let end_ns = START_NS + scenario.secs * SEC;
+        let (mut next_arrival, mut next_event) = (0, 0);
+        let (mut pump_wake, mut video_wake, mut next_sample) = (START_NS, START_NS, START_NS);
+        let mut mapped = false;
+        let mut stats = Vec::new();
+
+        while self.now() < end_ns {
+            let now = self.now();
+            while let Some((at, event)) = scenario.events.get(next_event) {
+                if START_NS + at > now {
+                    break;
+                }
+                self.apply(event);
+                next_event += 1;
+            }
+            while let Some(arrival) = arrivals.get(next_arrival) {
+                if arrival.at_ns > now {
+                    break;
+                }
+                self.receive(arrival.media);
+                next_arrival += 1;
+            }
+            self.step_workers(now, &mut pump_wake, &mut video_wake, &mut mapped);
+            if now >= next_sample {
+                stats.push(self.stats());
+                next_sample = now + 100 * MS;
+            }
+            let next = [
+                Some(pump_wake),
+                Some(video_wake),
+                Some(next_sample),
+                Some(end_ns),
+                arrivals.get(next_arrival).map(|a| a.at_ns),
+                scenario.events.get(next_event).map(|(at, _)| START_NS + at),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(end_ns);
+            self.clock.store(next.max(now + 1), Relaxed);
+        }
+
+        self.finish_report(scenario, &arrivals, stats)
     }
 }
 
@@ -985,6 +1032,28 @@ struct Window {
     max_late_ms: f64,
 }
 
+impl Window {
+    /// Picture and sound agree within `tolerance_ns` for every frame shown in
+    /// the window, and every one of them could be measured.
+    fn assert_in_sync(&self, tolerance_ns: i64) {
+        let tol = tolerance_ns as f64 / 1e6;
+        assert!(self.frames > 0, "no frames shown in {self:?}");
+        assert!(
+            self.unmeasured * 20 <= self.frames,
+            "the audio of most frames could not be located: {self:?}"
+        );
+        assert!(
+            self.min_offset_ms >= -tol && self.max_offset_ms <= tol,
+            "out of sync by more than {tol:.1}ms: {self:?}"
+        );
+    }
+
+    /// No frame in the window reached libobs after its own timestamp.
+    fn assert_paced(&self) {
+        assert_eq!(self.late, 0, "frames handed over late: {self:?}");
+    }
+}
+
 impl Report {
     /// When the audio of content PTS `pts_ns` plays, read off the PCM.
     fn audio_plays_at(&self, pts_ns: i64) -> Option<f64> {
@@ -1004,7 +1073,7 @@ impl Report {
     fn pictures(&self) -> impl Iterator<Item = &Shown> {
         self.shown
             .iter()
-            .filter(|f| !f.repeat && f.displayed_ns.is_some())
+            .filter(|f| !f.is_repeat() && f.displayed_ns.is_some())
     }
 
     /// The frames handed over between `from_s` and `to_s` after the open.
@@ -1027,7 +1096,7 @@ impl Report {
         // `VideoThread::settle_anchor_candidate`).
         let late: Vec<i64> = frames
             .iter()
-            .filter(|f| !f.anchor)
+            .filter(|f| !f.is_anchor())
             .map(|f| f.late_ns())
             .filter(|&l| l > consts::VIDEO_PACING_SLACK_NS)
             .collect();
@@ -1063,11 +1132,11 @@ impl Report {
             steady.from_s,
             steady.to_s,
             self.play_head_lag_ns as f64 / 1e6,
-            self.shown.iter().filter(|f| f.repeat).count(),
+            self.shown.iter().filter(|f| f.is_repeat()).count(),
             self.overflows,
             self.shown
                 .iter()
-                .filter(|f| !f.repeat && f.displayed_ns.is_some())
+                .filter(|f| !f.is_repeat() && f.displayed_ns.is_some())
                 .count(),
             self.video_sent,
             s.video_delay_ms,
@@ -1079,26 +1148,6 @@ impl Report {
     }
 
     // ── Promises ──
-
-    /// Picture and sound agree within `tolerance_ns` for every frame shown in
-    /// the window, and every one of them could be measured.
-    fn assert_in_sync(&self, w: &Window, tolerance_ns: i64) {
-        let tol = tolerance_ns as f64 / 1e6;
-        assert!(w.frames > 0, "no frames shown in {w:?}");
-        assert!(
-            w.unmeasured * 20 <= w.frames,
-            "the audio of most frames could not be located: {w:?}"
-        );
-        assert!(
-            w.min_offset_ms >= -tol && w.max_offset_ms <= tol,
-            "out of sync by more than {tol:.1}ms: {w:?}"
-        );
-    }
-
-    /// No frame in the window reached libobs after its own timestamp.
-    fn assert_paced(&self, w: &Window) {
-        assert_eq!(w.late, 0, "frames handed over late: {w:?}");
-    }
 
     /// The libobs audio contract: timestamps contiguous except across the
     /// restarts the plugin declares and counts.
@@ -1144,7 +1193,7 @@ impl Report {
     /// canvas does as the two clocks slip past each other.
     fn assert_nothing_dropped_after(&self, from_s: f64) {
         let from = START_NS + (from_s * SEC as f64) as u64;
-        let handed = || self.shown.iter().filter(|f| !f.repeat);
+        let handed = || self.shown.iter().filter(|f| !f.is_repeat());
         let first = handed()
             .find(|f| f.handed_ns >= from)
             .expect("frames shown")
@@ -1164,8 +1213,8 @@ impl Report {
     /// every frame within the tolerance and handed over in time.
     fn assert_settled(&self, from_s: f64, to_s: f64) -> Window {
         let w = self.window(from_s, to_s);
-        self.assert_in_sync(&w, SYNC_TOLERANCE_NS);
-        self.assert_paced(&w);
+        w.assert_in_sync(SYNC_TOLERANCE_NS);
+        w.assert_paced();
         w
     }
 
@@ -1387,11 +1436,8 @@ fn a_clean_link_is_in_sync_from_the_first_frame() {
         let all = report.window(0.0, 30.0);
         report.print(&format!("clean {fps}fps"), &all);
 
-        report.assert_in_sync(
-            &all,
-            report.tick_ns as i64 + 2 * consts::VIDEO_PACING_SLACK_NS,
-        );
-        report.assert_paced(&all);
+        all.assert_in_sync(report.tick_ns as i64 + 2 * consts::VIDEO_PACING_SLACK_NS);
+        all.assert_paced();
         report.assert_nothing_dropped_after(0.0);
         report.assert_healthy();
         assert_eq!(report.video_delay_ms(0.0), 0..=0, "{fps}fps");
@@ -1596,7 +1642,7 @@ fn a_target_buffer_edit_during_a_hold_build_ends_in_sync() {
     let report = target_edit_during_build();
     let after = report.assert_settled(90.0, 120.0);
     report.print("target edit during build", &after);
-    report.assert_in_sync(&after, (report.tick_ns + 2 * MS) as i64);
+    after.assert_in_sync((report.tick_ns + 2 * MS) as i64);
     assert_eq!(report.video_delay_ms(90.0), 0..=0);
 }
 
@@ -1642,7 +1688,7 @@ fn video_without_audio_is_paced_a_tick_behind_its_arrival() {
 
     let tick_ms = report.tick_ns / MS;
     assert_eq!(report.video_delay_ms(0.5), tick_ms..=tick_ms);
-    report.assert_paced(&all);
+    all.assert_paced();
     report.assert_nothing_dropped_after(0.0);
     // The anchoring frame carries the time of the tick that takes it up,
     // not its due time, so the spacing is measured from the frame after it.
@@ -1700,11 +1746,8 @@ fn a_render_stall_while_anchoring_leaves_no_offset() {
             &format!("render stall of {len_ms}ms at the anchor"),
             &steady,
         );
-        report.assert_in_sync(
-            &steady,
-            report.tick_ns as i64 + 2 * consts::VIDEO_PACING_SLACK_NS,
-        );
-        report.assert_paced(&steady);
+        steady.assert_in_sync(report.tick_ns as i64 + 2 * consts::VIDEO_PACING_SLACK_NS);
+        steady.assert_paced();
         report.assert_healthy();
     }
 }

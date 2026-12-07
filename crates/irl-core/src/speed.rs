@@ -2,6 +2,7 @@
 
 use crate::config::Watermarks;
 use crate::consts;
+use crate::timing::AvUs;
 
 /// Drain ceiling for a Catch-Up Speed setting, clamped to the slider's range.
 pub fn catchup_speed_max(catchup_percent: i32) -> f32 {
@@ -35,7 +36,7 @@ pub struct SpeedInputs {
     /// Regulation mode.
     pub mode: SpeedMode,
     /// FFmpeg `av_gettime` microseconds, for the trim's dt.
-    pub now_us: u64,
+    pub now_us: AvUs,
     /// Concealment or post-reset recovery is active (do not integrate into trim).
     pub recovery_active: bool,
 }
@@ -44,7 +45,7 @@ pub struct SpeedInputs {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpeedTrim {
     value: f32,
-    last_us: Option<u64>,
+    last_us: Option<AvUs>,
 }
 
 impl SpeedTrim {
@@ -234,9 +235,9 @@ pub struct StuckReport {
 
 #[derive(Debug, Clone, Copy)]
 struct StuckState {
-    since_us: u64,
+    since_us: AvUs,
     fill_ms: i32,
-    last_warn_us: Option<u64>,
+    last_warn_us: Option<AvUs>,
 }
 
 /// Inputs for one [`DrainWatch::observe`] cycle.
@@ -251,7 +252,7 @@ pub struct DrainSample {
     /// Drain ceiling (`catchup_speed_max`).
     pub max_speed: f32,
     /// FFmpeg `av_gettime` timestamp (µs).
-    pub now_us: u64,
+    pub now_us: AvUs,
 }
 
 /// Detects an unwinnable drain (sender faster than Catch-Up Speed).
@@ -309,7 +310,7 @@ mod tests {
                 wm: Watermarks::derive(target_ms),
                 max_speed: catchup_speed_max(consts::DEFAULT_CATCHUP_PERCENT as i32),
             },
-            now_us,
+            now_us: AvUs(now_us),
             recovery_active,
         }
     }
@@ -370,7 +371,7 @@ mod tests {
             &mut trim,
             SpeedInputs {
                 mode: SpeedMode::Disabled,
-                now_us: T0 + 500 * DT_US,
+                now_us: AvUs(T0 + 500 * DT_US),
                 recovery_active: false,
             },
         );
@@ -386,7 +387,7 @@ mod tests {
             target_ms: 120,
             speed: 1.05,
             max_speed: 1.05,
-            now_us,
+            now_us: AvUs(now_us),
         };
         assert_eq!(watch.observe(sample(T0)), None);
         assert_eq!(watch.observe(sample(T0 + 19_000_000)), None);

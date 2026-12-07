@@ -14,8 +14,8 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use irl_core::{
-    ArrivalFloor, AudioBuffer, AudioBursts, AudioHold, DrainWatch, HwDecode, LastSample,
-    OutputClock, PlayoutMapping, SpeedCarry, SpeedTrim, WaitGate, Watermarks, consts,
+    ArrivalFloor, AudioBuffer, AudioBursts, AudioHold, AvUs, HwDecode, ObsNs, OutputClock,
+    PlayoutMapping, PtsNs, SpeedTrim, Watermarks, consts,
 };
 
 /// Settings latched at stream open; changing any forces a restart.
@@ -156,49 +156,55 @@ pub struct RunFlags {
     pub video_present: AtomicBool,
 }
 
-/// Audio fade / cut transition state machine (mutually exclusive transitions).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum AudioFade {
-    #[default]
-    None,
-    /// New connection: start a full `FADE_DURATION_MS` fade-in ramp.
-    StartRampIn,
-    /// Mid-ramp across chunks.
-    RampIn { remaining: u32 },
-    /// Short post-concealment / post-cut / post-stall fade-in.
-    ShortIn,
-    /// Low-latency backlog cut: fade this chunk out, cut on the next cycle.
-    LowLatencyCutOut,
+/// Deferred reset requested by the receiver thread for `AudioPump`-owned state.
+///
+/// Ordered by severity so multiple resets before the next pump iteration never
+/// drop a stronger request (`Connection` > `Timing` > `ForgetLastSample`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PumpReset {
+    /// Format changed: forget the concealment tail sample.
+    ForgetLastSample,
+    /// Audio/stream timing reset: reset pump timing state, keeping any connection ramp-in.
+    Timing,
+    /// New connection or disconnect: reset all pump state including `hold_wait` and fade in.
+    Connection,
 }
 
-/// Audio timing state under `Shared::audio_state`.
+/// Cross-thread audio timing state under `Shared::audio_state`.
+///
+/// Pump-private fields (last sample, fade state machine, stuck-drain watch,
+/// speed carry, aligning-read flag, prime wait gate) live on `AudioPump` and
+/// are reset via `pending_pump_reset`.
 #[derive(Debug, Default)]
 pub struct AudioState {
     pub clock: OutputClock,
     pub mapping: PlayoutMapping,
-    pub out_last: LastSample,
-    pub fade: AudioFade,
     pub startup_warmup_remaining_ms: i32,
     pub decoded_frame_samples: i32,
-    pub latest_audio_stream_pts_ns: Option<i64>,
-    pub recovery_until_us: Option<u64>,
-    pub drain: DrainWatch,
+    pub latest_audio_stream_pts: Option<PtsNs>,
+    pub recovery_until: Option<AvUs>,
     pub speed_trim: SpeedTrim,
-    pub speed_carry: SpeedCarry,
-    pub align_read_pending: bool,
     pub hold: AudioHold,
     pub hold_live: ArrivalFloor,
     pub bursts: AudioBursts,
     pub hold_skew_ms: i32,
     pub hold_bursts_ms: i32,
     pub hold_ms: i32,
-    pub hold_wait: WaitGate,
+    pub pending_pump_reset: Option<PumpReset>,
 }
 
 impl AudioState {
     #[must_use]
     pub fn playout_mapping(&self) -> PlayoutMapping {
         self.mapping
+    }
+
+    /// Record a deferred pump-state reset, preserving any stronger pending request.
+    pub fn request_pump_reset(&mut self, reset: PumpReset) {
+        self.pending_pump_reset = Some(
+            self.pending_pump_reset
+                .map_or(reset, |prev| prev.max(reset)),
+        );
     }
 }
 
@@ -217,7 +223,10 @@ pub struct ConnStats {
     pub audio_hold_ms: AtomicI32,
     pub video_arrival_pts_ns: AtomicI64,
     pub video_frame_interval_ns: AtomicI64,
-    pub video_ts_init: AtomicBool,
+    /// Incremented whenever the video-only fallback clock must re-anchor.
+    pub fallback_reset_gen: AtomicU64,
+    /// Set once the video play head anchors onto a live frame; cleared on disconnect.
+    pub video_playing: AtomicBool,
     pub last_video_width: AtomicI32,
     pub last_video_height: AtomicI32,
 }
@@ -231,6 +240,11 @@ impl ConnStats {
 
     pub fn set_current_speed(&self, speed: f32) {
         self.current_speed_bits.store(speed.to_bits(), Relaxed);
+    }
+
+    /// Force the video-only fallback clock to re-anchor on its next frame.
+    pub fn request_fallback_reanchor(&self) {
+        self.fallback_reset_gen.fetch_add(1, Relaxed);
     }
 }
 
@@ -252,9 +266,9 @@ pub struct LifetimeStats {
 /// Compressed packet queued for the video thread.
 pub struct TimedPacket {
     pub packet: ffmpeg::Packet,
-    pub pts_ns: i64,
+    pub pts: PtsNs,
     pub bytes: usize,
-    pub received_ns: u64,
+    pub received: ObsNs,
 }
 
 /// Ordered messages from receiver → video thread.
@@ -305,14 +319,14 @@ impl VideoQueue {
     /// O(1) in steady state (scans from each end past any rare decoder msg).
     fn span_ns(&self) -> i64 {
         let pts_of = |msg: &VideoMsg| match msg {
-            VideoMsg::Packet(p) => Some(p.pts_ns),
+            VideoMsg::Packet(p) => Some(p.pts),
             VideoMsg::Decoder(_) => None,
         };
         match (
             self.msgs.iter().find_map(pts_of),
             self.msgs.iter().rev().find_map(pts_of),
         ) {
-            (Some(a), Some(b)) => (b - a).max(0),
+            (Some(a), Some(b)) => b.delta_ns(a).max(0),
             _ => 0,
         }
     }

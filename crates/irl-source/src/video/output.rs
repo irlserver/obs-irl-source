@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::sys::{AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 use ffmpeg::{AVPixelFormat, Frame, FramePool, Scaler};
-use irl_core::{consts, timing};
+use irl_core::{ObsNs, PtsNs, consts, timing};
 use obs::{ColorRange, ColorSpace, VideoFormat, VideoFrame};
 
 use crate::video::thread::{CachedOffset, FallbackAnchor, TransferPool, VideoThread};
@@ -110,38 +110,37 @@ impl VideoThread {
     }
 
     /// OBS timestamp a freshly transferred frame is scheduled for (base + delay floor).
-    pub fn due_time(&mut self, frame: &Frame) -> u64 {
-        let base_ns = self.base_due(frame);
-        self.delay.due_ns(frame.pts(), base_ns)
+    pub fn due_time(&mut self, frame: &Frame) -> ObsNs {
+        let base = self.base_due(frame);
+        self.delay.due_ns(PtsNs(frame.pts()), base)
     }
 
     /// Undelayed OBS due time: audio playout mapping when present, else video-only fallback.
-    pub fn base_due(&mut self, frame: &Frame) -> u64 {
-        let pts_ns = frame.pts();
+    pub fn base_due(&mut self, frame: &Frame) -> ObsNs {
+        let pts = PtsNs(frame.pts());
         let now = self.now_ns();
         let (mapping, startup_warmup_ms) = {
             let state = self.shared.audio_state();
             (state.playout_mapping(), state.startup_warmup_remaining_ms)
         };
-        if let Some(mapped) = mapping.map(pts_ns) {
+        if let Some(mapped) = mapping.map(pts) {
             return mapped;
         }
 
-        let anchor = if self.shared.conn.video_ts_init.load(Relaxed)
-            && let Some(a) = self.fallback_anchor
-        {
-            a
-        } else {
-            let a = FallbackAnchor {
-                sys_base: now,
-                pts_base: pts_ns,
-            };
-            self.fallback_anchor = Some(a);
-            self.shared.conn.video_ts_init.store(true, Relaxed);
-            a
+        let reset_gen = self.shared.conn.fallback_reset_gen.load(Relaxed);
+        let anchor = match self.fallback_anchor {
+            Some((g, a)) if g == reset_gen => a,
+            _ => {
+                let a = FallbackAnchor {
+                    sys_base: now,
+                    pts_base: pts,
+                };
+                self.fallback_anchor = Some((reset_gen, a));
+                a
+            }
         };
 
-        let computed = timing::fallback_anchor(pts_ns, anchor.pts_base, anchor.sys_base, now);
+        let computed = timing::fallback_anchor(pts, anchor.pts_base, anchor.sys_base, now);
         if !self.shared.flags.audio_present.load(Relaxed) {
             return computed;
         }
@@ -149,7 +148,7 @@ impl VideoThread {
         if !self.shared.cfg.low_latency_audio {
             audio_lead_ms += i64::from(self.shared.hot.watermarks().target_ms);
         }
-        computed + audio_lead_ms.max(0) as u64 * 1_000_000
+        computed.add_ns(audio_lead_ms.max(0) as u64 * 1_000_000)
     }
 
     #[must_use]
@@ -161,19 +160,16 @@ impl VideoThread {
     pub fn playout_offset(&mut self) -> Option<i64> {
         let now = self.now_ns();
         if let Some(offset_ns) = self.shared.audio_state().playout_mapping().offset_ns() {
-            self.playout_offset = Some(CachedOffset {
-                offset_ns,
-                at_ns: now,
-            });
+            self.playout_offset = Some(CachedOffset { offset_ns, at: now });
             return Some(offset_ns);
         }
         self.playout_offset
-            .filter(|c| now.saturating_sub(c.at_ns) <= consts::VIDEO_OFFSET_HOLD_NS)
+            .filter(|c| now.saturating_sub(c.at) <= consts::VIDEO_OFFSET_HOLD_NS)
             .map(|c| c.offset_ns)
     }
 
     /// Hand a system-memory frame to OBS (zero-copy when OBS supports the format, else swscale → NV12).
-    pub fn output_frame(&mut self, frame: &Frame, timestamp: u64) -> bool {
+    pub fn output_frame(&mut self, frame: &Frame, timestamp: ObsNs) -> bool {
         let colors = frame.colorimetry();
         let cs = convert_color_space(colors.colorspace, colors.color_trc);
         let range = convert_color_range(colors.color_range);
@@ -194,7 +190,7 @@ impl VideoThread {
         if direct {
             let mut obs_frame =
                 VideoFrame::new(frame.width() as u32, frame.height() as u32, obs_fmt)
-                    .timestamp(timestamp)
+                    .timestamp(timestamp.as_ns())
                     .colorimetry(cs, range);
             for (index, plane) in lent.iter().enumerate() {
                 if let Some((data, linesize)) = *plane {
@@ -210,7 +206,7 @@ impl VideoThread {
     fn output_frame_via_nv12(
         &mut self,
         frame: &Frame,
-        timestamp: u64,
+        timestamp: ObsNs,
         cs: ColorSpace,
         range: ColorRange,
     ) -> bool {
@@ -248,7 +244,7 @@ impl VideoThread {
         }
 
         let obs_frame = VideoFrame::new(width as u32, height as u32, VideoFormat::Nv12)
-            .timestamp(timestamp)
+            .timestamp(timestamp.as_ns())
             .colorimetry(cs, range)
             .plane(0, &self.nv12_scratch[..y_size], width as u32)
             .plane(1, &self.nv12_scratch[y_size..need], width as u32);

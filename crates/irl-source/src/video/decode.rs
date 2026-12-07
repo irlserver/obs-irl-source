@@ -2,29 +2,24 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use irl_core::{consts, timing};
+use ffmpeg::{AVCodecID, CodecContext, Frame, Rational};
+use irl_core::{AvUs, consts};
 
+use crate::decode_util::{BurstAction, send_packet_with_eagain};
 use crate::shared::{Shared, VideoDecoder};
 use crate::video::intake::{self, DecodeState, PktGate};
 
 fn note_decode_error(state: &mut DecodeState, stage: &str) {
-    state.decode_errors += 1;
     state.mark_decoder_corrupted();
-    if state.decode_errors < consts::DECODER_ERROR_BURST {
-        return;
-    }
-    let now_us = ffmpeg::gettime_us() as u64;
-    if timing::throttle(
-        &mut state.last_warning_us,
-        now_us,
-        consts::DECODER_WARNING_INTERVAL_US,
-    ) {
+    let now_us = AvUs(ffmpeg::gettime_us() as u64);
+    if let BurstAction::Triggered {
+        errors, warn: true, ..
+    } = state.burst.record_error(now_us, false)
+    {
         irl_warn!(
-            "Video decoder {stage}: corruption burst ({} consecutive errors), waiting for the next keyframe",
-            state.decode_errors
+            "Video decoder {stage}: corruption burst ({errors} consecutive errors), waiting for the next keyframe"
         );
     }
-    state.decode_errors = 0;
 }
 
 fn gate_open(shared: &Shared, state: &mut DecodeState, is_key: bool) -> bool {
@@ -38,16 +33,16 @@ fn gate_open(shared: &Shared, state: &mut DecodeState, is_key: bool) -> bool {
         state.pkt_gate = PktGate::Open;
         return true;
     }
-    let now_us = ffmpeg::gettime_us() as u64;
+    let now = AvUs(ffmpeg::gettime_us() as u64);
     let since = match state.pkt_gate {
         PktGate::Waiting(Some(t)) => t,
         PktGate::Waiting(None) => {
-            state.pkt_gate = PktGate::Waiting(Some(now_us));
-            now_us
+            state.pkt_gate = PktGate::Waiting(Some(now));
+            now
         }
         PktGate::Open => return true,
     };
-    if now_us.saturating_sub(since) < consts::VIDEO_PKT_GATE_TIMEOUT_US {
+    if now.saturating_sub(since) < consts::VIDEO_PKT_GATE_TIMEOUT_US {
         return false;
     }
     state.pkt_gate = PktGate::Open;
@@ -55,27 +50,22 @@ fn gate_open(shared: &Shared, state: &mut DecodeState, is_key: bool) -> bool {
 }
 
 fn drain(
-    (decoder, scratch): (&mut VideoDecoder, &mut ffmpeg::Frame),
+    (dec, scratch): (&mut CodecContext, &mut Frame),
+    (tb, codec_id): (Rational, AVCodecID),
     shared: &Shared,
     state: &mut DecodeState,
-    out: &mut Vec<ffmpeg::Frame>,
+    out: &mut Vec<Frame>,
 ) {
     loop {
-        match decoder.ctx.receive_frame(scratch) {
+        match dec.receive_frame(scratch) {
             Err(err) if err.is_eagain() || err.is_eof() => return,
             Err(_) => {
                 note_decode_error(state, "receive");
                 return;
             }
             Ok(()) => {
-                state.decode_errors = 0;
-                if let Some(frame) = intake::handle_frame(
-                    shared,
-                    state,
-                    scratch,
-                    decoder.time_base,
-                    decoder.codec_id,
-                ) {
+                state.burst.on_ok();
+                if let Some(frame) = intake::handle_frame(shared, state, scratch, tb, codec_id) {
                     out.push(frame);
                 }
                 scratch.unref();
@@ -86,29 +76,27 @@ fn drain(
 
 /// Decode one packet, appending any frames that pass intake to `out`.
 pub fn decode_packet(
-    (decoder, scratch): (&mut VideoDecoder, &mut ffmpeg::Frame),
+    (decoder, scratch): (&mut VideoDecoder, &mut Frame),
     shared: &Shared,
     state: &mut DecodeState,
     packet: &ffmpeg::Packet,
-    out: &mut Vec<ffmpeg::Frame>,
+    out: &mut Vec<Frame>,
 ) {
     if !gate_open(shared, state, packet.is_key()) {
         return;
     }
-
-    let mut result = decoder.ctx.send_packet(packet);
-    if result.as_ref().is_err_and(|e| e.is_eagain()) {
-        shared.lifetime.video_pkt_eagain.fetch_add(1, Relaxed);
-        drain((decoder, scratch), shared, state, out);
-        result = decoder.ctx.send_packet(packet);
-        if result.as_ref().is_err_and(|e| e.is_eagain()) {
-            shared.lifetime.video_pkt_dropped.fetch_add(1, Relaxed);
-        }
-    }
+    let meta = (decoder.time_base, decoder.codec_id);
+    let result = send_packet_with_eagain(
+        &mut decoder.ctx,
+        packet,
+        &shared.lifetime.video_pkt_eagain,
+        &shared.lifetime.video_pkt_dropped,
+        |dec| drain((dec, scratch), meta, shared, state, out),
+    );
 
     match result {
         Err(err) if !err.is_eagain() && !err.is_eof() => note_decode_error(state, "send"),
-        Ok(()) | Err(_) => state.decode_errors = 0,
+        Ok(()) | Err(_) => state.burst.on_ok(),
     }
-    drain((decoder, scratch), shared, state, out);
+    drain((&mut decoder.ctx, scratch), meta, shared, state, out);
 }

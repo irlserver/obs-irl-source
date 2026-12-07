@@ -22,8 +22,8 @@
 //! settling versus limit-cycling, and whether a transient leaks into the trim.
 
 use irl_core::{
-    SpeedCarry, SpeedController, SpeedInputs, SpeedMode, SpeedTrim, Watermarks, catchup_speed_max,
-    consts,
+    AvUs, SpeedCarry, SpeedController, SpeedInputs, SpeedMode, SpeedTrim, Watermarks,
+    catchup_speed_max, consts,
 };
 
 /// One pump cycle is one decoded audio chunk: 1024 frames at 48 kHz.
@@ -69,7 +69,7 @@ impl Loop {
                     wm: self.wm,
                     max_speed: self.max_speed,
                 },
-                now_us: T0 + self.step * DT_US,
+                now_us: AvUs(T0 + self.step * DT_US),
                 recovery_active: recovery,
             },
         );

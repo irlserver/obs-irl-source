@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
@@ -369,7 +370,7 @@ fn forget_session(id: &str) {
     mutate_and_persist(id, |e| e.session = Session::SignedOut);
 }
 
-fn refresh_access_token(id: &str) -> Result<String, ApiError> {
+fn refresh_access_token(client: &ureq::Agent, id: &str) -> Result<String, ApiError> {
     let grant = {
         let reg = registry().lock();
         reg.by_id.get(id).and_then(|e| {
@@ -384,7 +385,7 @@ fn refresh_access_token(id: &str) -> Result<String, ApiError> {
         forget_session(id);
         return Err(ApiError::Unauthorized);
     };
-    match oauth::refresh(&token_endpoint, &client_id, &refresh_token) {
+    match oauth::refresh_with(client, &token_endpoint, &client_id, &refresh_token) {
         Ok(tokens) => {
             let access = tokens.access_token.clone();
             mutate_and_persist(id, |e| {
@@ -410,7 +411,21 @@ fn refresh_access_token(id: &str) -> Result<String, ApiError> {
     }
 }
 
-fn with_token<T>(id: &str, f: impl Fn(&str) -> Result<T, ApiError>) -> Result<T, ApiError> {
+fn check_cancelled(stop: Option<&AtomicBool>) -> Result<(), ApiError> {
+    if stop.is_some_and(|s| s.load(Relaxed)) {
+        Err(ApiError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn with_token<T>(
+    client: &ureq::Agent,
+    id: &str,
+    stop: Option<&AtomicBool>,
+    f: impl Fn(&str) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    check_cancelled(stop)?;
     let current = registry()
         .lock()
         .by_id
@@ -418,11 +433,14 @@ fn with_token<T>(id: &str, f: impl Fn(&str) -> Result<T, ApiError>) -> Result<T,
         .and_then(|e| e.session.access_token().map(str::to_owned));
     let token = match current {
         Some(t) => t,
-        None => refresh_access_token(id)?,
+        None => refresh_access_token(client, id)?,
     };
+    check_cancelled(stop)?;
     match f(&token) {
         Err(ApiError::Unauthorized) => {
-            let fresh = refresh_access_token(id)?;
+            check_cancelled(stop)?;
+            let fresh = refresh_access_token(client, id)?;
+            check_cancelled(stop)?;
             match f(&fresh) {
                 Err(ApiError::Unauthorized) => {
                     forget_session(id);
@@ -451,7 +469,9 @@ pub fn refresh(base_url: &str) {
         let Some((id, name, endpoint)) = target else {
             return;
         };
-        match with_token(&id, |token| protocol::list_ingests(&endpoint, token)) {
+        match with_token(protocol::agent(), &id, None, |token| {
+            protocol::list_ingests(&endpoint, token)
+        }) {
             Ok(ingests) => {
                 log_info!("Loaded {} ingest(s) from {name}", ingests.len());
                 mutate_and_persist(&id, |e| e.session.set_ingests(ingests));
@@ -498,8 +518,12 @@ pub fn sign_out(base_url: &str) {
     });
 }
 
-/// Synchronously resolve the pull URL for `ingest_id`.
-pub fn resolve(base_url: &str, ingest_id: &str) -> Result<String, ApiError> {
+fn resolve_with(
+    base_url: &str,
+    ingest_id: &str,
+    client: &ureq::Agent,
+    stop: Option<&AtomicBool>,
+) -> Result<String, ApiError> {
     let base_url = normalize_base_url(base_url).ok_or(ApiError::Unauthorized)?;
     if !valid_ingest_id(ingest_id) {
         return Err(ApiError::NotFound(String::new()));
@@ -514,7 +538,21 @@ pub fn resolve(base_url: &str, ingest_id: &str) -> Result<String, ApiError> {
         })
     };
     let (id, endpoint) = target.ok_or(ApiError::Unauthorized)?;
-    with_token(&id, |token| {
-        protocol::resolve_url(&endpoint, ingest_id, token)
+    with_token(client, &id, stop, |token| {
+        protocol::resolve_url_with(client, &endpoint, ingest_id, token)
     })
+}
+
+/// Synchronously resolve the pull URL for `ingest_id`.
+pub fn resolve(base_url: &str, ingest_id: &str) -> Result<String, ApiError> {
+    resolve_with(base_url, ingest_id, protocol::agent(), None)
+}
+
+/// Short-timeout, cancellable variant of [`resolve`] for background URL rechecks.
+pub fn resolve_quick(
+    base_url: &str,
+    ingest_id: &str,
+    stop: &AtomicBool,
+) -> Result<String, ApiError> {
+    resolve_with(base_url, ingest_id, protocol::quick_agent(), Some(stop))
 }

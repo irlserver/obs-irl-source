@@ -32,5 +32,5 @@ pub use sync::{
     ArrivalFloor, AudioBursts, AudioHold, DelayRaise, DelayRelax, FrameArrival, HoldChange,
     RampStep, VideoDelay, WaitGate, WaitStatus, hold_ms,
 };
-pub use timing::{OutputClock, PlayoutMapping};
+pub use timing::{AvUs, ObsNs, OutputClock, PlayoutMapping, PtsNs};
 pub use url::{UrlRecheck, awaits_caller, demuxer_options};

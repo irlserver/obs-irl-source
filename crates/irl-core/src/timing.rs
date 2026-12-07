@@ -1,6 +1,108 @@
-//! Clock arithmetic, rescaling, playout mapping, and video-only fallback.
+//! Typed clock domains (`ObsNs`, `AvUs`, `PtsNs`), integer rescaling,
+//! audio output clock, playout mapping, and video fallback timing.
 
 use crate::consts;
+
+// ── Clock domain newtypes (zero-cost, impossible to mix) ──
+
+/// OBS monotonic clock timestamp (`os_gettime_ns`, nanoseconds).
+#[must_use]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct ObsNs(pub u64);
+
+impl ObsNs {
+    /// Raw nanosecond value.
+    pub const fn as_ns(self) -> u64 {
+        self.0
+    }
+
+    /// Milliseconds (truncating).
+    pub const fn as_ms(self) -> u64 {
+        self.0 / 1_000_000
+    }
+
+    /// Saturated elapsed nanoseconds since `earlier`.
+    pub const fn saturating_sub(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+
+    /// Signed difference `self - other` (ns).
+    pub const fn delta_ns(self, other: Self) -> i64 {
+        self.0 as i64 - other.0 as i64
+    }
+
+    /// Advance by `ns` nanoseconds.
+    pub const fn add_ns(self, ns: u64) -> Self {
+        Self(self.0.wrapping_add(ns))
+    }
+
+    /// Rewind by `ns` nanoseconds (saturating at 0).
+    pub const fn sub_ns(self, ns: u64) -> Self {
+        Self(self.0.saturating_sub(ns))
+    }
+
+    /// Offset `self - pts` as a stream-to-OBS mapping offset (ns).
+    pub const fn offset_from_pts(self, pts: PtsNs) -> i64 {
+        self.0 as i64 - pts.0
+    }
+}
+
+/// FFmpeg monotonic clock timestamp (`av_gettime`, microseconds).
+#[must_use]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct AvUs(pub u64);
+
+impl AvUs {
+    /// Raw microsecond value.
+    pub const fn as_us(self) -> u64 {
+        self.0
+    }
+
+    /// Checked elapsed microseconds since `earlier`.
+    pub const fn checked_sub(self, earlier: Self) -> Option<u64> {
+        self.0.checked_sub(earlier.0)
+    }
+
+    /// Saturated elapsed microseconds since `earlier`.
+    pub const fn saturating_sub(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+
+    /// Advance by `us` microseconds.
+    pub const fn add_us(self, us: u64) -> Self {
+        Self(self.0.saturating_add(us))
+    }
+}
+
+/// Stream media presentation or decode timestamp (nanoseconds).
+#[must_use]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct PtsNs(pub i64);
+
+impl PtsNs {
+    /// Raw nanosecond value.
+    pub const fn as_ns(self) -> i64 {
+        self.0
+    }
+
+    /// Signed difference `self - other` (ns).
+    pub const fn delta_ns(self, other: Self) -> i64 {
+        self.0 - other.0
+    }
+
+    /// Shift by signed `ns` nanoseconds.
+    pub const fn add_ns(self, ns: i64) -> Self {
+        Self(self.0 + ns)
+    }
+
+    /// Map into OBS time by adding a playout `offset_ns` (clamped to `>= 0`).
+    pub fn with_offset(self, offset_ns: i64) -> ObsNs {
+        ObsNs((self.0 + offset_ns).max(0) as u64)
+    }
+}
 
 // ── Integer rescaling (av_rescale_rnd / av_rescale_q) ──
 
@@ -41,17 +143,17 @@ pub(crate) fn rescale_q_up(a: i64, bn: i64, bd: i64, cn: i64, cd: i64) -> i64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClockLine {
-    anchor_ns: u64,
+    anchor: ObsNs,
     samples: u64,
 }
 
 impl ClockLine {
-    fn next_ts(self, rate: u32) -> u64 {
+    fn next_ts(self, rate: u32) -> ObsNs {
         if rate == 0 {
-            return self.anchor_ns;
+            return self.anchor;
         }
         let offset = rescale_near(self.samples as i64, 1_000_000_000, i64::from(rate));
-        self.anchor_ns.wrapping_add(offset as u64)
+        self.anchor.add_ns(offset as u64)
     }
 }
 
@@ -70,10 +172,10 @@ impl OutputClock {
         self.0.map_or(0, |line| line.samples)
     }
 
-    /// Start a new clock line whose first sample plays at `at_ns`.
-    pub fn restart(&mut self, at_ns: u64) {
+    /// Start a new clock line whose first sample plays at `at`.
+    pub fn restart(&mut self, at: ObsNs) {
         self.0 = Some(ClockLine {
-            anchor_ns: at_ns,
+            anchor: at,
             samples: 0,
         });
     }
@@ -84,12 +186,12 @@ impl OutputClock {
     }
 
     /// Timestamp the next claimed sample will carry, or `None` when unprimed.
-    pub fn next_ts(&self, rate: u32) -> Option<u64> {
+    pub fn next_ts(&self, rate: u32) -> Option<ObsNs> {
         self.0.map(|line| line.next_ts(rate))
     }
 
     /// Reserve `frames` and return the timestamp of the first of them.
-    pub fn claim(&mut self, frames: u32, rate: u32) -> Option<u64> {
+    pub fn claim(&mut self, frames: u32, rate: u32) -> Option<ObsNs> {
         let line = self.0.as_mut()?;
         let ts = line.next_ts(rate);
         line.samples += u64::from(frames);
@@ -115,32 +217,32 @@ enum MappingState {
     #[default]
     Empty,
     OutputOnly {
-        obs_end_ns: u64,
+        obs_end: ObsNs,
     },
     Published {
-        obs_end_ns: u64,
-        pts_end_ns: i64,
+        obs_end: ObsNs,
+        pts_end: PtsNs,
         baseline: Option<Baseline>,
     },
 }
 
 impl PlayoutMapping {
     /// Record the latest chunk handed to OBS.
-    pub fn publish(&mut self, obs_end_ns: u64, pts_end_ns: i64) {
+    pub fn publish(&mut self, obs_end: ObsNs, pts_end: PtsNs) {
         let baseline = match self.0 {
             MappingState::Published { baseline, .. } => baseline,
             MappingState::Empty | MappingState::OutputOnly { .. } => None,
         };
-        self.0 = if obs_end_ns == 0 {
+        self.0 = if obs_end.0 == 0 {
             MappingState::Empty
-        } else if pts_end_ns > 0 {
+        } else if pts_end.0 > 0 {
             MappingState::Published {
-                obs_end_ns,
-                pts_end_ns,
+                obs_end,
+                pts_end,
                 baseline,
             }
         } else {
-            MappingState::OutputOnly { obs_end_ns }
+            MappingState::OutputOnly { obs_end }
         };
     }
 
@@ -154,11 +256,11 @@ impl PlayoutMapping {
         matches!(self.0, MappingState::Published { .. })
     }
 
-    /// Latest stream end PTS (0 when absent).
-    pub fn pts_end_ns(&self) -> i64 {
+    /// Latest stream end PTS (`PtsNs(0)` when absent).
+    pub fn pts_end(&self) -> PtsNs {
         match self.0 {
-            MappingState::Published { pts_end_ns, .. } => pts_end_ns,
-            MappingState::Empty | MappingState::OutputOnly { .. } => 0,
+            MappingState::Published { pts_end, .. } => pts_end,
+            MappingState::Empty | MappingState::OutputOnly { .. } => PtsNs(0),
         }
     }
 
@@ -166,24 +268,22 @@ impl PlayoutMapping {
     pub fn offset_ns(&self) -> Option<i64> {
         match self.0 {
             MappingState::Published {
-                obs_end_ns,
-                pts_end_ns,
-                ..
-            } => Some(obs_end_ns as i64 - pts_end_ns),
+                obs_end, pts_end, ..
+            } => Some(obs_end.offset_from_pts(pts_end)),
             MappingState::Empty | MappingState::OutputOnly { .. } => None,
         }
     }
 
-    /// OBS time at which `pts_ns` plays (clamped to `>= 0`).
-    pub fn map(&self, pts_ns: i64) -> Option<u64> {
-        Some((pts_ns + self.offset_ns()?).max(0) as u64)
+    /// OBS time at which `pts` plays (clamped to `>= 0`).
+    pub fn map(&self, pts: PtsNs) -> Option<ObsNs> {
+        Some(pts.with_offset(self.offset_ns()?))
     }
 
     /// Latch the baseline for `av_drift` once a mapping is published.
     pub fn take_baseline(&mut self, hold_ms: i32) -> bool {
         let MappingState::Published {
-            obs_end_ns,
-            pts_end_ns,
+            obs_end,
+            pts_end,
             baseline,
         } = &mut self.0
         else {
@@ -193,7 +293,7 @@ impl PlayoutMapping {
             return false;
         }
         *baseline = Some(Baseline {
-            offset_ns: *obs_end_ns as i64 - *pts_end_ns,
+            offset_ns: obs_end.offset_from_pts(*pts_end),
             hold_ms,
             trim_moved_ns: 0,
         });
@@ -214,15 +314,15 @@ impl PlayoutMapping {
     /// Offset drift since baseline, net of audio hold and speed trim.
     pub fn drift_ns(&self, hold_ms: i32) -> Option<i64> {
         let MappingState::Published {
-            obs_end_ns,
-            pts_end_ns,
+            obs_end,
+            pts_end,
             baseline: Some(b),
         } = self.0
         else {
             return None;
         };
         let hold_moved_ns = i64::from(hold_ms - b.hold_ms) * 1_000_000;
-        Some((obs_end_ns as i64 - pts_end_ns) - b.offset_ns - hold_moved_ns - b.trim_moved_ns)
+        Some(obs_end.offset_from_pts(pts_end) - b.offset_ns - hold_moved_ns - b.trim_moved_ns)
     }
 
     /// Reset to empty.
@@ -317,23 +417,25 @@ pub fn frames_to_ns(frames: u64, rate: u32) -> u64 {
     (u128::from(frames) * 1_000_000_000 / u128::from(rate)) as u64
 }
 
-/// Rate limit: returns `true` and updates `last` unless less than `interval` elapsed.
-pub fn throttle(last: &mut u64, now: u64, interval: u64) -> bool {
-    if *last != 0 && now.wrapping_sub(*last) < interval {
+/// FFmpeg-domain rate limit: returns `true` and updates `last` unless less than `interval_us` elapsed.
+pub fn throttle(last: &mut Option<AvUs>, now: AvUs, interval_us: u64) -> bool {
+    if let Some(prev) = *last
+        && now.saturating_sub(prev) < interval_us
+    {
         return false;
     }
-    *last = now;
+    *last = Some(now);
     true
 }
 
 /// Video-only fallback anchor: clamps drift past `±500 ms`.
-pub fn fallback_anchor(pts_ns: i64, pts_base_ns: i64, sys_base_ns: u64, now_ns: u64) -> u64 {
-    let computed = sys_base_ns.wrapping_add((pts_ns - pts_base_ns) as u64);
-    let drift = computed as i64 - now_ns as i64;
+pub fn fallback_anchor(pts: PtsNs, pts_base: PtsNs, sys_base: ObsNs, now: ObsNs) -> ObsNs {
+    let computed = sys_base.add_ns(pts.delta_ns(pts_base) as u64);
+    let drift = computed.delta_ns(now);
     if drift < -consts::VIDEO_TS_CLAMP_NS {
-        now_ns
+        now
     } else if drift > consts::VIDEO_TS_CLAMP_NS {
-        now_ns + consts::VIDEO_TS_CAP_NS
+        now.add_ns(consts::VIDEO_TS_CAP_NS)
     } else {
         computed
     }
@@ -360,9 +462,9 @@ mod tests {
         let mut clock = OutputClock::default();
         assert!(!clock.is_primed());
         assert_eq!(clock.next_ts(48_000), None);
-        clock.restart(1_000_000_000);
-        assert_eq!(clock.claim(960, 48_000), Some(1_000_000_000));
-        assert_eq!(clock.claim(960, 48_000), Some(1_020_000_000));
+        clock.restart(ObsNs(1_000_000_000));
+        assert_eq!(clock.claim(960, 48_000), Some(ObsNs(1_000_000_000)));
+        assert_eq!(clock.claim(960, 48_000), Some(ObsNs(1_020_000_000)));
         clock.stand_down();
         assert!(!clock.is_primed());
     }
@@ -370,10 +472,10 @@ mod tests {
     #[test]
     fn playout_mapping_tracks_drift_net_of_hold_and_trim() {
         let mut m = PlayoutMapping::default();
-        m.publish(3_000_000_000, 10_000_000_000);
-        assert_eq!(m.map(10_016_000_000), Some(3_016_000_000));
+        m.publish(ObsNs(3_000_000_000), PtsNs(10_000_000_000));
+        assert_eq!(m.map(PtsNs(10_016_000_000)), Some(ObsNs(3_016_000_000)));
         assert!(m.take_baseline(100));
-        m.publish(3_200_000_000, 10_000_000_000);
+        m.publish(ObsNs(3_200_000_000), PtsNs(10_000_000_000));
         assert_eq!(m.drift_ns(300), Some(0));
         m.clear();
         assert_eq!(m, PlayoutMapping::default());
@@ -399,13 +501,13 @@ mod tests {
 
     #[test]
     fn fallback_and_interval_ema_clamp_outliers() {
-        let now = 10_000_000_000u64;
-        assert_eq!(fallback_anchor(0, 600_000_000, now, now), now);
+        let now = ObsNs(10_000_000_000);
+        assert_eq!(fallback_anchor(PtsNs(0), PtsNs(600_000_000), now, now), now);
         assert_eq!(
-            fallback_anchor(600_000_000, 0, now, now),
-            now + consts::VIDEO_TS_CAP_NS
+            fallback_anchor(PtsNs(600_000_000), PtsNs(0), now, now),
+            now.add_ns(consts::VIDEO_TS_CAP_NS)
         );
-        assert_eq!(interval_ema(16_666_666, 2_000_000_000), 16_666_666);
-        assert_eq!(interval_ema(0, 16_666_666), 16_666_666);
+        assert_eq!(interval_ema(0, 16_666_667), 16_666_667);
+        assert_eq!(interval_ema(16_666_667, 500_000_000), 16_666_667);
     }
 }

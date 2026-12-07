@@ -13,8 +13,12 @@ mod registry;
 mod store;
 
 pub use catalog::{Catalog, CatalogEntry, CatalogError};
-pub use protocol::{ApiError, Ingest, normalize_base_url};
-pub use registry::{ProviderView, provider_for, refresh, resolve, sign_in, sign_out};
+pub use protocol::{
+    ApiError, Ingest, PickDecision, PickInput, decide_ingest_pick, normalize_base_url,
+};
+pub use registry::{
+    ProviderView, provider_for, refresh, resolve, resolve_quick, sign_in, sign_out,
+};
 
 /// Log severity forwarded to the plugin logger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
