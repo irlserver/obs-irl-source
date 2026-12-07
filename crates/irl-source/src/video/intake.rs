@@ -2,8 +2,9 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use irl_core::timing;
+use irl_core::{AvUs, PtsNs, timing};
 
+use crate::decode_util::DecodeBurst;
 use crate::shared::Shared;
 
 /// Packet-level keyframe gate before feeding the decoder.
@@ -11,7 +12,7 @@ use crate::shared::Shared;
 pub enum PktGate {
     #[default]
     Open,
-    Waiting(Option<u64>),
+    Waiting(Option<AvUs>),
 }
 
 /// Damage / corrupt-frame logging state (fixes the old `skip_logged` overload).
@@ -28,11 +29,10 @@ enum StreamHealth {
 #[derive(Debug)]
 pub struct DecodeState {
     pub pkt_gate: PktGate,
-    pub decode_errors: i32,
-    pub last_warning_us: u64,
+    pub(crate) burst: DecodeBurst,
     health: StreamHealth,
     missing_pts_logged: bool,
-    prev_pts_ns: Option<i64>,
+    prev_pts: Option<PtsNs>,
     last_dims: Option<(i32, i32)>,
 }
 
@@ -40,11 +40,10 @@ impl Default for DecodeState {
     fn default() -> Self {
         Self {
             pkt_gate: PktGate::Waiting(None),
-            decode_errors: 0,
-            last_warning_us: 0,
+            burst: DecodeBurst::default(),
             health: StreamHealth::Clean,
             missing_pts_logged: false,
-            prev_pts_ns: None,
+            prev_pts: None,
             last_dims: None,
         }
     }
@@ -56,9 +55,8 @@ impl DecodeState {
     }
 
     pub fn reset_timeline(&mut self) {
-        self.prev_pts_ns = None;
-        self.decode_errors = 0;
-        self.last_warning_us = 0;
+        self.prev_pts = None;
+        self.burst.reset();
         self.health = StreamHealth::Clean;
         self.missing_pts_logged = false;
     }
@@ -113,19 +111,19 @@ pub fn handle_frame(
             dims.0,
             dims.1
         );
-        shared.conn.video_ts_init.store(false, Relaxed);
+        shared.conn.request_fallback_reanchor();
     }
     state.last_dims = Some(dims);
     shared.conn.last_video_width.store(dims.0, Relaxed);
     shared.conn.last_video_height.store(dims.1, Relaxed);
 
-    let pts_ns = ffmpeg::rescale_q(pts, tb, ffmpeg::NS_TIME_BASE);
-    if let Some(prev_pts) = state.prev_pts_ns.replace(pts_ns) {
+    let pts = PtsNs(ffmpeg::rescale_q(pts, tb, ffmpeg::NS_TIME_BASE));
+    if let Some(prev_pts) = state.prev_pts.replace(pts) {
         let prev = shared.conn.video_frame_interval_ns.load(Relaxed);
         shared
             .conn
             .video_frame_interval_ns
-            .store(timing::interval_ema(prev, pts_ns - prev_pts), Relaxed);
+            .store(timing::interval_ema(prev, pts.delta_ns(prev_pts)), Relaxed);
     }
 
     if shared.conn.total_video_frames.fetch_add(1, Relaxed) == 0 {
@@ -133,7 +131,7 @@ pub fn handle_frame(
     }
 
     let mut queued = frame.new_ref().ok()?;
-    queued.set_pts(pts_ns);
+    queued.set_pts(pts.as_ns());
     Some(queued)
 }
 

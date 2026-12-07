@@ -6,6 +6,7 @@
 #[macro_use]
 pub mod log;
 
+mod decode_util;
 mod providers;
 mod settings;
 mod websocket;

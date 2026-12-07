@@ -5,15 +5,17 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use irl_core::UrlRecheck;
 use irl_core::consts::PROVIDER_WATCH_POLL_MS;
-use irl_provider::{ApiError, Catalog, Hooks, Ingest, Level, ProviderView};
+use irl_provider::{
+    ApiError, Catalog, Hooks, Ingest, Level, PickDecision, PickInput, ProviderView,
+};
 use obs::{
     CallData, ClickAction, Data, MediaState, ModifiedAction, OwnedData, OwnedSource, Properties,
     PropertiesRef, SourceHandle, TextType,
@@ -40,7 +42,6 @@ const CATALOG_FILE: &CStr = c"providers.json";
 static CUSTOM_URL: Mutex<String> = Mutex::new(String::new());
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 static URL_WATCH: Mutex<Option<UrlWatch>> = Mutex::new(None);
-static WATCH_STOPPING: AtomicBool = AtomicBool::new(false);
 
 fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(load_catalog)
@@ -92,7 +93,7 @@ pub fn shutdown() {
     let Some(watch) = URL_WATCH.lock().take() else {
         return;
     };
-    WATCH_STOPPING.store(true, Relaxed);
+    watch.stopping.store(true, Relaxed);
     let _ = watch.tx.send(WatchMsg::Stop);
     let _ = watch.thread.join();
 }
@@ -113,6 +114,7 @@ fn wake_dialogs() {
 // ── Background URL watch ──────────────────────────────────────
 
 struct UrlWatch {
+    stopping: Arc<AtomicBool>,
     tx: Sender<WatchMsg>,
     thread: JoinHandle<()>,
 }
@@ -134,7 +136,9 @@ struct Pick {
 
 fn start_url_watch() {
     let (tx, rx) = mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
     let thread_tx = tx.clone();
+    let thread_stop = Arc::clone(&stopping);
     let spawned = std::thread::Builder::new()
         .name("irl-provider-watch".into())
         .spawn(move || {
@@ -144,8 +148,8 @@ fn start_url_watch() {
                 loop {
                     match rx.recv_timeout(poll) {
                         Err(RecvTimeoutError::Timeout) => scan_sources(&mut watched, &thread_tx),
-                        Ok(WatchMsg::Resolve(pick)) if !WATCH_STOPPING.load(Relaxed) => {
-                            resolve_again(pick, &mut watched);
+                        Ok(WatchMsg::Resolve(pick)) if !thread_stop.load(Relaxed) => {
+                            resolve_again(pick, &mut watched, &thread_stop);
                         }
                         Ok(WatchMsg::Resolve(_)) => {}
                         Ok(WatchMsg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -154,7 +158,13 @@ fn start_url_watch() {
             });
         });
     match spawned {
-        Ok(thread) => *URL_WATCH.lock() = Some(UrlWatch { tx, thread }),
+        Ok(thread) => {
+            *URL_WATCH.lock() = Some(UrlWatch {
+                stopping,
+                tx,
+                thread,
+            });
+        }
         Err(e) => irl_warn!("Could not start the provider URL watch: {e}"),
     }
 }
@@ -225,10 +235,10 @@ fn current_pick(source_name: &CStr) -> Option<(OwnedSource, Pick)> {
     Some((source, pick))
 }
 
-fn resolve_again(pick: Pick, watched: &mut HashMap<CString, UrlRecheck>) {
-    let fresh = match irl_provider::resolve(&pick.base_url, &pick.ingest_id) {
+fn resolve_again(pick: Pick, watched: &mut HashMap<CString, UrlRecheck>, stopping: &AtomicBool) {
+    let fresh = match irl_provider::resolve_quick(&pick.base_url, &pick.ingest_id, stopping) {
         Ok(fresh) => fresh,
-        Err(ApiError::Unauthorized) => return,
+        Err(ApiError::Unauthorized | ApiError::Cancelled) => return,
         Err(e) => {
             irl_info!("Could not ask the provider for the stream's URL again: {e}");
             return;
@@ -474,37 +484,49 @@ impl ModifiedAction for IngestPicked {
         let Some(slot) = Slot::parse(name, PREFIX_INGEST) else {
             return false;
         };
-        let pick = if let Some(pick) = settings.get_str(name) {
-            pick
-        } else {
-            let Some(only) = only_ingest(slot, *settings) else {
-                return false;
-            };
-            settings.set_str(name, &cstring(&only));
-            only
-        };
-
         let id_key = slot.key(PREFIX_RESOLVED_ID);
         let url_key = slot.key(PREFIX_RESOLVED_URL);
-        if settings.get_str(&id_key).as_deref() == Some(pick.as_str()) {
-            if settings.get_str(&url_key) == settings.get_str(KEY_URL) {
-                return false;
-            }
-            settings.set_str(name, c"");
-            settings.set_str(&id_key, c"");
-            settings.set_str(&url_key, c"");
-            return true;
-        }
+        let selected = settings.get_str(name);
+        let only = selected
+            .is_none()
+            .then(|| only_ingest(slot, *settings))
+            .flatten();
+        let resolved_id = settings.get_str(&id_key);
+        let resolved_url = settings.get_str(&url_key);
+        let current_url = settings.get_str(KEY_URL);
 
-        if let Some(url) = resolve_pick(slot, *settings, &pick) {
-            crate::log::log_input_url("Provider ingest selected", &url);
-            settings.set_str(KEY_URL, &url);
-            settings.set_str(&id_key, &cstring(&pick));
-            settings.set_str(&url_key, &url);
-        } else {
-            settings.set_str(name, c"");
+        match irl_provider::decide_ingest_pick(PickInput {
+            selected_ingest: selected.as_deref(),
+            resolved_id: resolved_id.as_deref(),
+            resolved_url: resolved_url.as_deref(),
+            current_url: current_url.as_deref(),
+            only_ingest: only.as_deref(),
+        }) {
+            PickDecision::NoChange => false,
+            PickDecision::ResetStale => {
+                settings.set_str(name, c"");
+                settings.set_str(&id_key, c"");
+                settings.set_str(&url_key, c"");
+                true
+            }
+            PickDecision::Resolve {
+                ingest_id,
+                auto_selected,
+            } => {
+                if auto_selected {
+                    settings.set_str(name, &cstring(&ingest_id));
+                }
+                if let Some(url) = resolve_pick(slot, *settings, &ingest_id) {
+                    crate::log::log_input_url("Provider ingest selected", &url);
+                    settings.set_str(KEY_URL, &url);
+                    settings.set_str(&id_key, &cstring(&ingest_id));
+                    settings.set_str(&url_key, &url);
+                } else {
+                    settings.set_str(name, c"");
+                }
+                true
+            }
         }
-        true
     }
 }
 

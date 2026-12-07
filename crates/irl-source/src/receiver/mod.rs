@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::{AVCodecID, CodecContext, FormatContext, Frame, HwDeviceContext, Packet, Rational};
-use irl_core::consts;
+use irl_core::{AvUs, ObsNs, consts};
 
+use crate::decode_util::DecodeBurst;
 use crate::receiver::audio_in::AudioIntake;
 use crate::shared::Shared;
 
@@ -18,9 +19,7 @@ use crate::shared::Shared;
 #[derive(Debug, Default)]
 pub struct ReceiverFlags {
     pub has_video_stream: bool,
-    pub audio_decode_errors: i32,
-    pub audio_last_decoder_flush_time_us: u64,
-    pub audio_last_decoder_warning_time_us: u64,
+    pub(crate) audio_burst: DecodeBurst,
 }
 
 impl ReceiverFlags {
@@ -29,9 +28,7 @@ impl ReceiverFlags {
     }
 
     pub fn clear_audio_errors(&mut self) {
-        self.audio_decode_errors = 0;
-        self.audio_last_decoder_flush_time_us = 0;
-        self.audio_last_decoder_warning_time_us = 0;
+        self.audio_burst.reset();
     }
 }
 
@@ -83,14 +80,14 @@ pub(super) struct ActiveSession {
     pub audio: Option<AudioStream>,
     pub video: Option<VideoStream>,
     pub _hw_device: Option<HwDeviceContext>,
-    pub eagain_since_us: Option<u64>,
-    pub last_stats_ns: u64,
+    pub eagain_since: Option<AvUs>,
+    pub last_stats: ObsNs,
 }
 
 impl ActiveSession {
-    fn retry_eagain(&mut self, now_us: u64) -> bool {
-        let since = *self.eagain_since_us.get_or_insert(now_us);
-        now_us.saturating_sub(since) < consts::IO_STALL_TIMEOUT_US
+    fn retry_eagain(&mut self, now: AvUs) -> bool {
+        let since = *self.eagain_since.get_or_insert(now);
+        now.saturating_sub(since) < consts::IO_STALL_TIMEOUT_US
     }
 
     fn codec_for_stream(&self, index: i32) -> Option<AVCodecID> {
@@ -183,7 +180,7 @@ impl Receiver {
                 let retry = self
                     .session
                     .as_mut()
-                    .is_some_and(|s| s.retry_eagain(ffmpeg::gettime_us() as u64));
+                    .is_some_and(|s| s.retry_eagain(AvUs(ffmpeg::gettime_us() as u64)));
                 if retry {
                     self.pkt.unref();
                     ffmpeg::usleep(1000);
@@ -194,14 +191,14 @@ impl Receiver {
             }
             Err(err) => {
                 if let Some(s) = self.session.as_mut() {
-                    s.eagain_since_us = None;
+                    s.eagain_since = None;
                 }
                 self.handle_stream_read_error(err);
                 return false;
             }
             Ok(()) => {
                 if let Some(s) = self.session.as_mut() {
-                    s.eagain_since_us = None;
+                    s.eagain_since = None;
                 }
             }
         }

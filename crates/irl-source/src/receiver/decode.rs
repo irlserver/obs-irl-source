@@ -3,9 +3,10 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use ffmpeg::{CodecContext, Frame, Rational};
-use irl_core::{consts, timing};
+use irl_core::{AvUs, ObsNs, PtsNs, consts};
 
 use crate::audio;
+use crate::decode_util::{BurstAction, send_packet_with_eagain};
 use crate::receiver::audio_in::{AudioFrameMeta, AudioIntake};
 use crate::receiver::{Receiver, ReceiverFlags};
 use crate::shared::{Shared, TimedPacket};
@@ -14,30 +15,24 @@ fn audio_error_burst(
     dec: &mut CodecContext,
     flags: &mut ReceiverFlags,
     (stage, flushing, cooling): (&str, &str, &str),
-) -> Option<u64> {
-    flags.audio_decode_errors += 1;
-    if flags.audio_decode_errors < consts::DECODER_ERROR_BURST {
+) -> Option<AvUs> {
+    let now_us = AvUs(ffmpeg::gettime_us() as u64);
+    let BurstAction::Triggered {
+        errors,
+        warn,
+        flush,
+        now_us,
+    } = flags.audio_burst.record_error(now_us, true)
+    else {
         return None;
-    }
-    let now_us = ffmpeg::gettime_us() as u64;
-    let do_flush = timing::throttle(
-        &mut flags.audio_last_decoder_flush_time_us,
-        now_us,
-        consts::DECODER_FLUSH_COOLDOWN_US,
-    );
-    if timing::throttle(
-        &mut flags.audio_last_decoder_warning_time_us,
-        now_us,
-        consts::DECODER_WARNING_INTERVAL_US,
-    ) {
+    };
+    if warn {
         irl_warn!(
-            "Audio decoder{stage}: corruption burst ({} consecutive errors){}",
-            flags.audio_decode_errors,
-            if do_flush { flushing } else { cooling }
+            "Audio decoder{stage}: corruption burst ({errors} consecutive errors){}",
+            if flush { flushing } else { cooling }
         );
     }
-    flags.audio_decode_errors = 0;
-    if !do_flush {
+    if !flush {
         return None;
     }
     dec.flush();
@@ -81,10 +76,10 @@ fn drain_audio_frames(
                 return;
             }
             Ok(()) => {
-                flags.audio_decode_errors = 0;
+                flags.audio_burst.on_ok();
                 let meta = AudioFrameMeta {
                     tb: audio_tb,
-                    received_ns: obs::time::gettime_ns(),
+                    received: ObsNs(obs::time::gettime_ns()),
                 };
                 audio_in.handle_frame(shared, flags, frame, meta);
                 frame.unref();
@@ -110,15 +105,13 @@ impl Receiver {
         let dec = &mut audio.dec;
         let audio_tb = audio.tb;
 
-        let mut result = dec.send_packet(pkt);
-        if result.as_ref().is_err_and(|e| e.is_eagain()) {
-            shared.lifetime.audio_pkt_eagain.fetch_add(1, Relaxed);
-            drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb));
-            result = dec.send_packet(pkt);
-            if result.as_ref().is_err_and(|e| e.is_eagain()) {
-                shared.lifetime.audio_pkt_dropped.fetch_add(1, Relaxed);
-            }
-        }
+        let result = send_packet_with_eagain(
+            dec,
+            pkt,
+            &shared.lifetime.audio_pkt_eagain,
+            &shared.lifetime.audio_pkt_dropped,
+            |dec| drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb)),
+        );
 
         match result {
             Err(err) if !err.is_eagain() && !err.is_eof() => {
@@ -128,7 +121,7 @@ impl Receiver {
                     ("", ", flushing", ", suppressing repeated flush"),
                 );
             }
-            Ok(()) | Err(_) => flags.audio_decode_errors = 0,
+            Ok(()) | Err(_) => flags.audio_burst.on_ok(),
         }
 
         drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb));
@@ -143,24 +136,26 @@ impl Receiver {
         else {
             return;
         };
-        let pts_ns = self.pkt.pts_or_dts().map_or(0, |pts| {
-            ffmpeg::rescale_q(pts, video_tb, ffmpeg::NS_TIME_BASE)
-        });
+        let pts = PtsNs(
+            self.pkt
+                .pts_or_dts()
+                .map_or(0, |p| ffmpeg::rescale_q(p, video_tb, ffmpeg::NS_TIME_BASE)),
+        );
         let bytes = self.pkt.size().max(0) as usize;
-        let received_ns = obs::time::gettime_ns();
-        let dts_ns = self
+        let received = ObsNs(obs::time::gettime_ns());
+        let dts = self
             .pkt
             .dts_or_pts()
-            .map(|dts| ffmpeg::rescale_q(dts, video_tb, ffmpeg::NS_TIME_BASE));
-        note_video_arrival(&self.shared, received_ns, pts_ns, dts_ns);
+            .map(|d| PtsNs(ffmpeg::rescale_q(d, video_tb, ffmpeg::NS_TIME_BASE)));
+        note_video_arrival(&self.shared, received, pts, dts);
 
         match self.pkt.new_ref() {
             Ok(packet) => self.shared.video.push_packet(
                 TimedPacket {
                     packet,
-                    pts_ns,
+                    pts,
                     bytes,
-                    received_ns,
+                    received,
                 },
                 &self.shared.lifetime,
             ),
@@ -173,9 +168,9 @@ impl Receiver {
 }
 
 /// Record arriving video packet PTS for stats and DTS for the audio hold.
-pub fn note_video_arrival(shared: &Shared, received_ns: u64, pts_ns: i64, dts_ns: Option<i64>) {
-    shared.conn.video_arrival_pts_ns.store(pts_ns, Relaxed);
-    if let Some(dts_ns) = dts_ns {
-        audio::hold::observe_video_packet(shared, received_ns, dts_ns);
+pub fn note_video_arrival(shared: &Shared, received: ObsNs, pts: PtsNs, dts: Option<PtsNs>) {
+    shared.conn.video_arrival_pts_ns.store(pts.as_ns(), Relaxed);
+    if let Some(dts) = dts {
+        audio::hold::observe_video_packet(shared, received, dts);
     }
 }

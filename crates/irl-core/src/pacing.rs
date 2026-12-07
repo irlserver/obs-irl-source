@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use crate::consts;
+use crate::timing::{ObsNs, PtsNs};
 
 /// Decision for the head frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +20,8 @@ pub enum DueVerdict {
 #[derive(Debug)]
 struct Entry<F> {
     frame: F,
-    pts_ns: i64,
-    due_ns: u64,
+    pts: PtsNs,
+    due: ObsNs,
     bytes: usize,
 }
 
@@ -56,7 +57,7 @@ impl<F> PacingQueue<F> {
     /// Media duration between oldest and newest queued frame.
     pub fn span_ns(&self) -> i64 {
         match (self.entries.front(), self.entries.back()) {
-            (Some(front), Some(back)) => (back.pts_ns - front.pts_ns).max(0),
+            (Some(front), Some(back)) => back.pts.delta_ns(front.pts).max(0),
             _ => 0,
         }
     }
@@ -66,40 +67,40 @@ impl<F> PacingQueue<F> {
     }
 
     /// Append a frame with its stream PTS, byte size, and initial due time.
-    pub fn push(&mut self, frame: F, pts_ns: i64, bytes: usize, due_ns: u64) {
+    pub fn push(&mut self, frame: F, pts: PtsNs, bytes: usize, due: ObsNs) {
         self.bytes += bytes;
         self.entries.push_back(Entry {
             frame,
-            pts_ns,
-            due_ns,
+            pts,
+            due,
             bytes,
         });
         self.peak = self.peak.max(self.entries.len());
     }
 
-    /// Drop queued frames when `pts_ns` jumps back by `>= LARGE_GAP_MS` (new sender).
-    pub fn drop_older_timeline(&mut self, pts_ns: i64) -> usize {
+    /// Drop queued frames when `pts` jumps back by `>= LARGE_GAP_MS` (new sender).
+    pub fn drop_older_timeline(&mut self, pts: PtsNs) -> usize {
         let Some(newest) = self.entries.back() else {
             return 0;
         };
-        if newest.pts_ns - pts_ns < i64::from(consts::LARGE_GAP_MS) * 1_000_000 {
+        if newest.pts.delta_ns(pts) < i64::from(consts::LARGE_GAP_MS) * 1_000_000 {
             return 0;
         }
         self.drain().len()
     }
 
     /// Re-derive every queued frame's due time from the current offset/floor.
-    pub fn reschedule(&mut self, mut map: impl FnMut(i64, &mut F) -> u64) {
+    pub fn reschedule(&mut self, mut map: impl FnMut(PtsNs, &mut F) -> ObsNs) {
         for entry in &mut self.entries {
-            entry.due_ns = map(entry.pts_ns, &mut entry.frame);
+            entry.due = map(entry.pts, &mut entry.frame);
         }
     }
 
-    /// Head frame verdict at `now_ns`.
-    pub fn due_now(&self, now_ns: u64, slack_ns: i64, allow_early: bool) -> Option<DueVerdict> {
-        let due_ns = self.entries.front()?.due_ns;
+    /// Head frame verdict at `now`.
+    pub fn due_now(&self, now: ObsNs, slack_ns: i64, allow_early: bool) -> Option<DueVerdict> {
+        let due = self.entries.front()?.due;
         let over = self.at_hard_ceiling() && allow_early;
-        let delta = due_ns as i64 - now_ns as i64;
+        let delta = due.delta_ns(now);
         if !over && delta > slack_ns {
             Some(DueVerdict::Wait(delta as u64))
         } else if over {
@@ -110,8 +111,8 @@ impl<F> PacingQueue<F> {
     }
 
     /// Due time of the head frame.
-    pub fn next_due(&self) -> Option<u64> {
-        self.entries.front().map(|e| e.due_ns)
+    pub fn next_due(&self) -> Option<ObsNs> {
+        self.entries.front().map(|e| e.due)
     }
 
     /// Reference to the head frame.
@@ -160,25 +161,25 @@ mod tests {
     #[test]
     fn bounds_timeline_drop_and_due_verdict() {
         let mut q = PacingQueue::new(250_000_000, 4, 400);
-        q.push(1, 8_000_000_000, 100, 1_000_000_000);
+        q.push(1, PtsNs(8_000_000_000), 100, ObsNs(1_000_000_000));
         assert_eq!(
-            q.due_now(900_000_000, 1_000_000, true),
+            q.due_now(ObsNs(900_000_000), 1_000_000, true),
             Some(DueVerdict::Wait(100_000_000))
         );
         assert_eq!(
-            q.due_now(999_500_000, 1_000_000, true),
+            q.due_now(ObsNs(999_500_000), 1_000_000, true),
             Some(DueVerdict::Emit)
         );
-        assert_eq!(q.drop_older_timeline(1_000_000_000), 1);
+        assert_eq!(q.drop_older_timeline(PtsNs(1_000_000_000)), 1);
         assert!(q.is_empty());
 
         for i in 0..4 {
-            q.push(i, i * 10_000_000, 100, 5_000_000_000);
+            q.push(i, PtsNs(i * 10_000_000), 100, ObsNs(5_000_000_000));
         }
         assert!(!q.has_room());
-        assert_eq!(q.due_now(0, 0, true), Some(DueVerdict::EmitEarly));
+        assert_eq!(q.due_now(ObsNs(0), 0, true), Some(DueVerdict::EmitEarly));
         assert_eq!(
-            q.due_now(0, 0, false),
+            q.due_now(ObsNs(0), 0, false),
             Some(DueVerdict::Wait(5_000_000_000))
         );
     }

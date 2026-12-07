@@ -7,7 +7,6 @@
 
 #![expect(
     clippy::unwrap_used,
-    clippy::fn_params_excessive_bools,
     clippy::cast_ptr_alignment,
     reason = "integration test harness"
 )]
@@ -17,7 +16,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use irl_core::{AudioBuffer, AudioFormat, consts};
+use irl_core::{AudioBuffer, AudioFormat, AvUs, ObsNs, PtsNs, consts};
 use obs_irl_source::audio::AudioPump;
 use obs_irl_source::receiver::ReceiverFlags;
 use obs_irl_source::receiver::audio_in::{AudioFrameMeta, AudioIntake};
@@ -27,7 +26,19 @@ use common::{CHANNELS, CHUNK_FRAMES, CHUNK_NS, RATE, Recorder};
 
 // ── Harness ───────────────────────────────────────────────────
 
-fn make_shared(low_latency: bool, adaptive: bool) -> Arc<Shared> {
+#[derive(Clone, Copy)]
+enum PumpMode {
+    BufferedStatic,
+    BufferedAdaptive,
+    LowLatencyAdaptive,
+}
+
+fn make_shared(mode: PumpMode) -> Arc<Shared> {
+    let (low_latency, adaptive) = match mode {
+        PumpMode::BufferedStatic => (false, false),
+        PumpMode::BufferedAdaptive => (false, true),
+        PumpMode::LowLatencyAdaptive => (true, true),
+    };
     let mut hot = common::hot_values(120);
     hot.adaptive_speed = adaptive.into();
     common::shared(common::stream_config(low_latency), hot)
@@ -41,16 +52,13 @@ fn make_pump(shared: &Arc<Shared>, clock: &Arc<AtomicU64>, recorder: &Recorder) 
 
     let clock = Arc::clone(clock);
     AudioPump::with_sink(Arc::clone(shared), Box::new(recorder.clone()))
-        .with_clock(Box::new(move || clock.load(Relaxed)))
+        .with_clock(Box::new(move || ObsNs(clock.load(Relaxed))))
 }
 
 /// A pump over a fresh `Shared`, the sink it emits into and the virtual clock
 /// it reads, starting at 1 s.
-fn harness(
-    low_latency: bool,
-    adaptive: bool,
-) -> (Arc<Shared>, Arc<AtomicU64>, Recorder, AudioPump) {
-    let shared = make_shared(low_latency, adaptive);
+fn harness(mode: PumpMode) -> (Arc<Shared>, Arc<AtomicU64>, Recorder, AudioPump) {
+    let shared = make_shared(mode);
     let clock = Arc::new(AtomicU64::new(1_000_000_000));
     let recorder = Recorder::with_samples();
     let pump = make_pump(&shared, &clock, &recorder);
@@ -64,7 +72,7 @@ fn write_chunk(shared: &Shared, pts_ns: i64, value: f32) {
         .audio_buf()
         .as_mut()
         .unwrap()
-        .write_pts(&samples, pts_ns);
+        .write_pts(&samples, PtsNs(pts_ns));
 }
 
 /// Append `count` consecutive chunks of `value`, starting at `*pts_ns` and
@@ -110,14 +118,14 @@ fn planar_aac_samples_follow_the_video_playout_mapping() {
     const TOLERANCE_NS: i64 = 5_000_000;
 
     for rate in [44_100, 48_000] {
-        let shared = make_shared(false, true);
+        let shared = make_shared(PumpMode::BufferedAdaptive);
         let clock = Arc::new(AtomicU64::new(10_000_000_000));
         let recorder = Recorder::with_samples();
         let ns = Arc::clone(&clock);
         let us = Arc::clone(&clock);
         let mut pump = AudioPump::with_sink(shared.clone(), Box::new(recorder.clone()))
-            .with_clock(Box::new(move || ns.load(Relaxed)))
-            .with_us_clock(Box::new(move || us.load(Relaxed) / 1000));
+            .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
+            .with_us_clock(Box::new(move || AvUs(us.load(Relaxed) / 1000)));
         let tb = ffmpeg::Rational::new(1, 90_000);
         let mut intake = AudioIntake::default();
         intake.init_pts_repair(tb);
@@ -138,7 +146,7 @@ fn planar_aac_samples_follow_the_video_playout_mapping() {
                 &frame,
                 AudioFrameMeta {
                     tb,
-                    received_ns: clock.load(Relaxed),
+                    received: ObsNs(clock.load(Relaxed)),
                 },
             );
 
@@ -152,11 +160,11 @@ fn planar_aac_samples_follow_the_video_playout_mapping() {
                     continue;
                 }
                 let i = out.frames as usize / 2;
-                let content_pts = (out.samples[i * CHANNELS as usize] as f64 * 1e9) as i64;
-                let audio_due = out.timestamp + i as u64 * 1_000_000_000 / rate as u64;
+                let content_pts = PtsNs((out.samples[i * CHANNELS as usize] as f64 * 1e9) as i64);
+                let audio_due = ObsNs(out.timestamp + i as u64 * 1_000_000_000 / rate as u64);
                 let state = shared.audio_state();
                 let video_due = state.mapping.map(content_pts).expect("a published mapping");
-                worst_ns = worst_ns.max((audio_due as i64 - video_due as i64).abs());
+                worst_ns = worst_ns.max(audio_due.delta_ns(video_due).abs());
                 checked += 1;
             }
         }
@@ -203,7 +211,7 @@ fn aac_frame(rate: i32, first_sample: i64, tb: ffmpeg::Rational) -> ffmpeg::Fram
 
 #[test]
 fn a_pump_burst_stops_when_disconnect_pauses_playback() {
-    let (shared, clock, recorder, mut pump) = harness(false, false);
+    let (shared, clock, recorder, mut pump) = harness(PumpMode::BufferedStatic);
     for i in 0..15 {
         write_chunk(&shared, i * CHUNK_NS as i64, 0.25);
     }
@@ -223,7 +231,7 @@ fn a_pump_burst_stops_when_disconnect_pauses_playback() {
 fn disconnect_fade_does_not_submit_stale_audio() {
     for rate in [44_100, 48_000] {
         for teardown_ns in [0, 1_000_000_000] {
-            let shared = make_shared(false, true);
+            let shared = make_shared(PumpMode::BufferedAdaptive);
             let recorder = Recorder::with_samples();
             let now = 10_000_000_000;
             let fmt = AudioFormat::new(rate, CHANNELS).unwrap();
@@ -233,14 +241,14 @@ fn disconnect_fade_does_not_submit_stale_audio() {
                 .audio_buf()
                 .as_mut()
                 .unwrap()
-                .write_pts(&data, 1_000_000_000);
+                .write_pts(&data, PtsNs(1_000_000_000));
             let mut state = shared.audio_state();
-            state.clock.restart(now + 80_000_000);
+            state.clock.restart(ObsNs(now + 80_000_000));
             obs_irl_source::receiver::stream::fade_out_buffered_audio(
                 &shared,
                 &mut state,
                 &recorder,
-                || now + teardown_ns,
+                || ObsNs(now + teardown_ns),
             );
             let emitted = recorder.emitted.lock();
             if teardown_ns == 0 {
@@ -267,7 +275,7 @@ fn disconnect_fade_does_not_submit_stale_audio() {
 /// frames/rate` — here over 10 000 consecutive chunks of a healthy stream.
 #[test]
 fn output_timestamps_are_contiguous_over_ten_thousand_chunks() {
-    let (shared, clock, recorder, mut pump) = harness(false, false);
+    let (shared, clock, recorder, mut pump) = harness(PumpMode::BufferedStatic);
 
     let mut pts_ns = 0i64;
     // Prime: target (120 ms) + lead (80 ms) must be queued before playback
@@ -318,7 +326,7 @@ fn output_timestamps_are_contiguous_over_ten_thousand_chunks() {
 /// real sample instead of clicking.
 #[test]
 fn underrun_conceals_with_shaped_silence() {
-    let (shared, clock, recorder, mut pump) = harness(false, false);
+    let (shared, clock, recorder, mut pump) = harness(PumpMode::BufferedStatic);
 
     let mut pts_ns = 0i64;
     write_chunks(&shared, &mut pts_ns, 15, 0.5);
@@ -373,7 +381,7 @@ fn underrun_conceals_with_shaped_silence() {
 /// arrived, with the sample rate submitted to OBS unchanged.
 #[test]
 fn speed_compensation_emits_fewer_frames_than_it_reads() {
-    let (shared, clock, recorder, mut pump) = harness(false, true);
+    let (shared, clock, recorder, mut pump) = harness(PumpMode::BufferedAdaptive);
 
     let mut pts_ns = 0i64;
     write_chunks(&shared, &mut pts_ns, 12, 0.1);
@@ -415,7 +423,7 @@ fn speed_compensation_emits_fewer_frames_than_it_reads() {
 /// backlog drains at whatever the slider says, not at a compiled-in +5 %.
 #[test]
 fn the_catchup_setting_bounds_the_drain_end_to_end() {
-    let (shared, clock, recorder, mut pump) = harness(false, true);
+    let (shared, clock, recorder, mut pump) = harness(PumpMode::BufferedAdaptive);
     shared
         .hot
         .catchup_percent
@@ -457,7 +465,7 @@ fn the_catchup_setting_bounds_the_drain_end_to_end() {
 /// nothing is to be done for.
 #[test]
 fn an_idle_pump_reports_when_it_next_has_work() {
-    let (shared, clock, _, mut pump) = harness(false, true);
+    let (shared, clock, _, mut pump) = harness(PumpMode::BufferedAdaptive);
 
     // Nothing buffered yet: the wake condition is a write from another
     // thread, which no deadline here can predict.
@@ -496,7 +504,7 @@ fn an_idle_pump_reports_when_it_next_has_work() {
 /// as long as the source stays quiet.
 #[test]
 fn a_quiet_low_latency_input_suspends_the_clock_instead_of_restart_looping() {
-    let (shared, clock, _, mut pump) = harness(true, true); // low latency
+    let (shared, clock, _, mut pump) = harness(PumpMode::LowLatencyAdaptive);
 
     // Prime on real audio.
     let mut pts_ns = 0i64;
@@ -541,7 +549,7 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
     const AAC_FRAMES: usize = 1024;
     const AAC_NS: u64 = AAC_FRAMES as u64 * 1_000_000_000 / RATE as u64;
 
-    let shared = make_shared(false, true);
+    let shared = make_shared(PumpMode::BufferedAdaptive);
     let clock = Arc::new(AtomicU64::new(1_000_000_000));
     let recorder = Recorder::with_samples();
 
@@ -552,11 +560,11 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
         let ns = Arc::clone(&clock);
         let us = Arc::clone(&clock);
         AudioPump::with_sink(Arc::clone(&shared), Box::new(recorder.clone()))
-            .with_clock(Box::new(move || ns.load(Relaxed)))
+            .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
             // The same virtual time, in the FFmpeg domain: the speed trim
             // integrates against this, and it has to advance with the buffer
             // or the loop under test never closes.
-            .with_us_clock(Box::new(move || us.load(Relaxed) / 1000))
+            .with_us_clock(Box::new(move || AvUs(us.load(Relaxed) / 1000)))
     };
 
     let mut pts_ns = 0i64;
@@ -566,7 +574,7 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
             .audio_buf()
             .as_mut()
             .unwrap()
-            .write_pts(&samples, *pts);
+            .write_pts(&samples, PtsNs(*pts));
         *pts += AAC_NS as i64;
     };
 
@@ -607,7 +615,7 @@ fn the_buffer_settles_on_the_configured_target_with_aac_chunks() {
 /// jitter buffer with the published chunk size and stream PTS.
 #[test]
 fn intake_discards_warmup_then_buffers_decoded_audio() {
-    let shared = make_shared(false, true);
+    let shared = make_shared(PumpMode::BufferedAdaptive);
     let tb = ffmpeg::Rational::new(1, RATE);
 
     let mut intake = AudioIntake::default();
@@ -623,7 +631,7 @@ fn intake_discards_warmup_then_buffers_decoded_audio() {
             &frame,
             AudioFrameMeta {
                 tb,
-                received_ns: (i * 20) as u64 * 1_000_000,
+                received: ObsNs((i * 20) as u64 * 1_000_000),
             },
         );
     }
@@ -639,8 +647,8 @@ fn intake_discards_warmup_then_buffers_decoded_audio() {
     let state = shared.audio_state();
     assert_eq!(state.decoded_frame_samples, CHUNK_FRAMES);
     assert_eq!(
-        state.latest_audio_stream_pts_ns,
-        Some((frames - 1) * CHUNK_NS as i64)
+        state.latest_audio_stream_pts,
+        Some(PtsNs((frames - 1) * CHUNK_NS as i64))
     );
 
     let buf = shared.audio_buf();

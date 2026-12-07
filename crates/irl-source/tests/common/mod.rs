@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use irl_core::{HwDecode, Watermarks, consts};
+use irl_core::{HwDecode, ObsNs, PtsNs, Watermarks, consts};
 use obs_irl_source::audio::AudioSink;
 use obs_irl_source::config::Config;
 use obs_irl_source::shared::{HotValues, LifetimeStats, Shared, StreamConfig, TimedPacket};
@@ -78,9 +78,9 @@ pub fn push_packet(shared: &Shared, pts_ns: i64, bytes: usize) {
     shared.video.push_packet(
         TimedPacket {
             packet: ffmpeg::Packet::new().unwrap(),
-            pts_ns,
+            pts: PtsNs(pts_ns),
             bytes,
-            received_ns: 0,
+            received: ObsNs(0),
         },
         &shared.lifetime,
     );
