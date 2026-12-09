@@ -62,7 +62,7 @@ pub fn reset_audio_timing_state(state: &mut AudioState) {
 pub fn reset_stream_timing_state(shared: &Shared, state: &mut AudioState) {
     reset_audio_timing_state(state);
     state.speed_trim.reset();
-    hold::forget_readings(state);
+    hold::audio_restarted(state);
     shared.conn.request_fallback_reanchor();
     shared.conn.video_frame_interval_ns.store(0, Relaxed);
     shared.conn.set_current_speed(1.0);

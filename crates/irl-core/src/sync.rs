@@ -613,6 +613,84 @@ pub fn hold_ms(skew_ms: i64, covered_ms: i32, margin_ms: i32, max_ms: i32) -> i3
     (skew_ms + i64::from(margin_ms) - i64::from(covered_ms)).clamp(0, i64::from(max_ms)) as i32
 }
 
+/// What one video packet gives the audio hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkewSample {
+    /// The video DTS started a new timeline: readings from the old one no
+    /// longer describe the sender.
+    NewVideoTimeline,
+    /// No reading: no audio yet, or the two streams are on different timelines.
+    Skip,
+    /// How far the video DTS lies behind the newest audio PTS (ns).
+    Reading(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Audio,
+    Video,
+}
+
+/// Pairs each video DTS with the newest audio PTS, and only while both streams
+/// are on the same timeline.
+///
+/// A new sender on a live connection, or a sender that restarts, starts both
+/// streams over, and in mux order one of them crosses first. Until the other
+/// follows, the pair compares two timelines, and a reading of hours would ask
+/// for the full hold. So a jump of [`consts::LARGE_GAP_MS`] or more in
+/// either stream, the rule PTS repair already applies to audio, holds readings
+/// back until the other stream has jumped too, or until the two are back
+/// within that gap of each other. A stream can jump alone (a long audio outage
+/// that PTS repair resets on), and then the readings come back together.
+#[derive(Debug, Default)]
+pub struct SkewPairing {
+    last_dts: Option<PtsNs>,
+    ahead: Option<Stream>,
+}
+
+impl SkewPairing {
+    /// Forget everything (new connection).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Audio started a new timeline (PTS repair reset).
+    pub fn audio_restarted(&mut self) {
+        self.crossed(Stream::Audio);
+    }
+
+    /// Pair a video packet's `dts` with the newest decoded audio PTS.
+    pub fn sample(&mut self, dts: PtsNs, audio_pts: Option<PtsNs>) -> SkewSample {
+        let gap_ns = i64::from(consts::LARGE_GAP_MS) * 1_000_000;
+        if self
+            .last_dts
+            .replace(dts)
+            .is_some_and(|last| dts.delta_ns(last).abs() >= gap_ns)
+        {
+            self.crossed(Stream::Video);
+            return SkewSample::NewVideoTimeline;
+        }
+        let Some(audio_pts) = audio_pts else {
+            return SkewSample::Skip;
+        };
+        let reading = audio_pts.delta_ns(dts);
+        if self.ahead.is_some() {
+            if reading.abs() >= gap_ns {
+                return SkewSample::Skip;
+            }
+            self.ahead = None;
+        }
+        SkewSample::Reading(reading)
+    }
+
+    fn crossed(&mut self, stream: Stream) {
+        self.ahead = match self.ahead {
+            Some(other) if other != stream => None,
+            _ => Some(stream),
+        };
+    }
+}
+
 /// A hold transition to apply and log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldChange {
@@ -850,5 +928,91 @@ mod tests {
         assert_eq!(gate.poll(ObsNs(149), 50, false), WaitStatus::Wait);
         assert_eq!(gate.poll(ObsNs(150), 50, false), WaitStatus::TimedOut);
         assert_eq!(gate.poll(ObsNs(200), 50, false), WaitStatus::Ready);
+    }
+
+    const OLD: i64 = 96_116_000 * MS as i64;
+    const NEW: i64 = 23_848_000 * MS as i64;
+
+    #[test]
+    fn skew_pairing_reads_video_behind_audio() {
+        let mut p = SkewPairing::default();
+        assert_eq!(p.sample(PtsNs(OLD), None), SkewSample::Skip);
+        assert_eq!(
+            p.sample(PtsNs(OLD), Some(PtsNs(OLD + 3000 * MS as i64))),
+            SkewSample::Reading(3000 * MS as i64),
+            "a large skew on one timeline is a reading, not a break"
+        );
+    }
+
+    #[test]
+    fn skew_pairing_skips_video_ahead_on_a_new_timeline_until_audio_follows() {
+        let mut p = SkewPairing::default();
+        let old_audio = Some(PtsNs(OLD));
+        assert!(matches!(
+            p.sample(PtsNs(OLD), old_audio),
+            SkewSample::Reading(0)
+        ));
+
+        assert_eq!(
+            p.sample(PtsNs(NEW), old_audio),
+            SkewSample::NewVideoTimeline
+        );
+        assert_eq!(
+            p.sample(PtsNs(NEW + 20 * MS as i64), old_audio),
+            SkewSample::Skip
+        );
+
+        p.audio_restarted();
+        let new_audio = Some(PtsNs(NEW + 3040 * MS as i64));
+        assert_eq!(
+            p.sample(PtsNs(NEW + 40 * MS as i64), new_audio),
+            SkewSample::Reading(3000 * MS as i64),
+            "once both crossed, a sender's own large skew reads again"
+        );
+    }
+
+    #[test]
+    fn skew_pairing_skips_old_video_behind_audio_on_a_new_timeline() {
+        let mut p = SkewPairing::default();
+        assert!(matches!(
+            p.sample(PtsNs(OLD), Some(PtsNs(OLD))),
+            SkewSample::Reading(0)
+        ));
+
+        p.audio_restarted();
+        assert_eq!(
+            p.sample(PtsNs(OLD + 20 * MS as i64), Some(PtsNs(NEW))),
+            SkewSample::Skip
+        );
+        assert_eq!(
+            p.sample(PtsNs(NEW), Some(PtsNs(NEW))),
+            SkewSample::NewVideoTimeline
+        );
+        assert_eq!(
+            p.sample(
+                PtsNs(NEW + 20 * MS as i64),
+                Some(PtsNs(NEW + 20 * MS as i64))
+            ),
+            SkewSample::Reading(0)
+        );
+    }
+
+    #[test]
+    fn skew_pairing_resumes_when_one_stream_jumps_alone() {
+        let mut p = SkewPairing::default();
+        assert!(matches!(
+            p.sample(PtsNs(OLD), Some(PtsNs(OLD))),
+            SkewSample::Reading(0)
+        ));
+
+        // A long audio outage: PTS repair resets, video stays on its timeline.
+        p.audio_restarted();
+        assert_eq!(
+            p.sample(
+                PtsNs(OLD + 20 * MS as i64),
+                Some(PtsNs(OLD + 60 * MS as i64))
+            ),
+            SkewSample::Reading(40 * MS as i64)
+        );
     }
 }

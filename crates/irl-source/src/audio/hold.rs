@@ -3,7 +3,9 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use irl_core::{HoldChange, ObsNs, PtsNs, WaitGate, WaitStatus, Watermarks, consts, timing};
+use irl_core::{
+    HoldChange, ObsNs, PtsNs, SkewSample, WaitGate, WaitStatus, Watermarks, consts, timing,
+};
 
 use crate::config::publish_watermarks;
 use crate::shared::{AudioState, Shared};
@@ -17,14 +19,20 @@ enum Need {
 /// Video packet arrival: measure sender skew against latest decoded audio PTS.
 pub fn observe_video_packet(shared: &Shared, received: ObsNs, dts: PtsNs) {
     let mut state = shared.audio_state();
+    let audio_pts = state.latest_audio_stream_pts;
+    let sample = state.skew_pairing.sample(dts, audio_pts);
+    if sample == SkewSample::NewVideoTimeline {
+        state.hold.reset();
+        state.hold_live.reset();
+    }
     state.hold_live.note(received, dts);
-    let Some(audio_pts) = state.latest_audio_stream_pts else {
+    let SkewSample::Reading(reading_ns) = sample else {
         return;
     };
     if !state.hold_live.live(received) {
         return;
     }
-    state.hold.observe(received, audio_pts.delta_ns(dts));
+    state.hold.observe(received, reading_ns);
 
     let covered_ms = covered_ms(shared, &state);
     let change = if !state.clock.is_primed() {
@@ -94,8 +102,13 @@ pub fn prime_may_wait(
     }
 }
 
-/// Forget readings across a timeline break while keeping the active hold.
-pub fn forget_readings(state: &mut AudioState) {
+/// Audio started a new timeline: forget readings while keeping the active hold.
+pub fn audio_restarted(state: &mut AudioState) {
+    forget_readings(state);
+    state.skew_pairing.audio_restarted();
+}
+
+fn forget_readings(state: &mut AudioState) {
     state.hold.reset();
     state.hold_live.reset();
     state.bursts.reset();
@@ -104,6 +117,7 @@ pub fn forget_readings(state: &mut AudioState) {
 /// Reset hold for a new connection and restore the user's Target Buffer.
 pub fn reset_connection(shared: &Shared, state: &mut AudioState) {
     forget_readings(state);
+    state.skew_pairing.reset();
     state.hold_skew_ms = 0;
     state.hold_bursts_ms = 0;
     if state.hold_ms == 0 {

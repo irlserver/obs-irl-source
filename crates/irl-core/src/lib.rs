@@ -30,7 +30,7 @@ pub use speed::{
 pub use stats::{FIELDS, StatKind, StatValue, StatsSnapshot, proc_declaration};
 pub use sync::{
     ArrivalFloor, AudioBursts, AudioHold, DelayRaise, DelayRelax, FrameArrival, HoldChange,
-    RampStep, VideoDelay, WaitGate, WaitStatus, hold_ms,
+    RampStep, SkewPairing, SkewSample, VideoDelay, WaitGate, WaitStatus, hold_ms,
 };
 pub use timing::{AvUs, ObsNs, OutputClock, PlayoutMapping, PtsNs};
 pub use url::{UrlRecheck, awaits_caller, demuxer_options};

@@ -15,7 +15,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use irl_core::{
     ArrivalFloor, AudioBuffer, AudioBursts, AudioHold, AvUs, HwDecode, ObsNs, OutputClock,
-    PlayoutMapping, PtsNs, SpeedTrim, Watermarks, consts,
+    PlayoutMapping, PtsNs, SkewPairing, SpeedTrim, Watermarks, consts,
 };
 
 /// Settings latched at stream open; changing any forces a restart.
@@ -187,6 +187,7 @@ pub struct AudioState {
     pub speed_trim: SpeedTrim,
     pub hold: AudioHold,
     pub hold_live: ArrivalFloor,
+    pub skew_pairing: SkewPairing,
     pub bursts: AudioBursts,
     pub hold_skew_ms: i32,
     pub hold_bursts_ms: i32,

@@ -20,6 +20,7 @@ use irl_core::{AudioBuffer, AudioFormat, AvUs, ObsNs, PtsNs, consts};
 use obs_irl_source::audio::AudioPump;
 use obs_irl_source::receiver::ReceiverFlags;
 use obs_irl_source::receiver::audio_in::{AudioFrameMeta, AudioIntake};
+use obs_irl_source::receiver::decode::note_video_arrival;
 use obs_irl_source::shared::Shared;
 
 use common::{CHANNELS, CHUNK_FRAMES, CHUNK_NS, RATE, Recorder};
@@ -536,6 +537,140 @@ fn a_quiet_low_latency_input_suspends_the_clock_instead_of_restart_looping() {
         "did not re-prime on real audio"
     );
     assert_eq!(shared.conn.audio_output_restarts.load(Relaxed), 0);
+}
+
+/// A new sender takes over the connection (#51). Its timestamps start over,
+/// hours behind the old sender's, and its first video packet arrives before
+/// its first audio frame, while the low-latency clock is suspended on the gap.
+/// That packet paired with the old sender's audio reads as video hours behind,
+/// and a hold sized from it would keep audio from ever priming again. Neither
+/// may happen: the hold stays put, audio comes back, and it fades in out of
+/// the gap rather than starting at full level.
+#[test]
+fn a_new_sender_whose_video_arrives_first_keeps_low_latency_audio_playing() {
+    const OLD_TIMELINE: i64 = 96_116 * RATE as i64;
+    const NEW_TIMELINE: i64 = 23_848 * RATE as i64;
+    const NEW_CHUNKS: i64 = 1000;
+    const NEW_LEVEL: f32 = 0.25;
+
+    let (shared, clock, recorder, pump) = harness(PumpMode::LowLatencyAdaptive);
+    let mut mux = Mux::new(Arc::clone(&shared), clock, pump);
+    mux.stream(OLD_TIMELINE, 500, 0.5);
+    assert!(shared.audio_state().clock.is_primed(), "never primed");
+    let hold_before = shared.audio_state().hold_ms;
+
+    // The old sender stops; 300 ms pass before the new one's first packet.
+    mux.idle(15);
+    assert!(
+        !shared.audio_state().clock.is_primed(),
+        "the low-latency clock should be suspended across the gap"
+    );
+
+    mux.stream(NEW_TIMELINE, NEW_CHUNKS, NEW_LEVEL);
+    assert_eq!(shared.audio_state().hold_ms, hold_before);
+    assert!(
+        shared.audio_state().clock.is_primed(),
+        "audio never came back"
+    );
+
+    let emitted = recorder.emitted.lock();
+    let is_new = |c: &&common::Emitted| c.samples.iter().any(|s| (s - NEW_LEVEL).abs() < 0.01);
+    let played_ms = emitted
+        .iter()
+        .filter(is_new)
+        .map(|c| u64::from(c.frames))
+        .sum::<u64>()
+        * 1000
+        / RATE as u64;
+    let sent_ms = NEW_CHUNKS as u64 * 20;
+    assert!(
+        played_ms + 200 >= sent_ms,
+        "only {played_ms}ms of the new sender's {sent_ms}ms played"
+    );
+    assert_fades_in_without_a_step(emitted.iter().find(is_new).unwrap(), NEW_LEVEL);
+}
+
+/// A constant `level` faded in starts near zero and rises without a step. The
+/// old stream's last samples played into it would start it higher and then drop.
+fn assert_fades_in_without_a_step(chunk: &common::Emitted, level: f32) {
+    let left: Vec<f32> = chunk
+        .samples
+        .iter()
+        .step_by(CHANNELS as usize)
+        .copied()
+        .collect();
+    assert!(
+        left[0].abs() < level / 10.0,
+        "the audio starts at {} instead of fading in",
+        left[0]
+    );
+    for (i, pair) in left.windows(2).enumerate() {
+        assert!(
+            pair[1] >= pair[0] - 1e-3,
+            "the fade-in steps down from {} to {} at frame {i}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// A sender on the receiver path: each 20 ms tick hands the video packet, then
+/// the audio frame of the same instant, to the real intake, and runs the pump.
+struct Mux {
+    shared: Arc<Shared>,
+    clock: Arc<AtomicU64>,
+    pump: AudioPump,
+    intake: AudioIntake,
+    flags: ReceiverFlags,
+    tb: ffmpeg::Rational,
+}
+
+impl Mux {
+    fn new(shared: Arc<Shared>, clock: Arc<AtomicU64>, pump: AudioPump) -> Self {
+        let tb = ffmpeg::Rational::new(1, RATE);
+        let mut intake = AudioIntake::default();
+        intake.init_pts_repair(tb);
+        Self {
+            shared,
+            clock,
+            pump,
+            intake,
+            flags: ReceiverFlags::default(),
+            tb,
+        }
+    }
+
+    /// `chunks` ticks of `level`, the first stamped `first_pts` (1/RATE).
+    fn stream(&mut self, first_pts: i64, chunks: i64, level: f32) {
+        for i in 0..chunks {
+            let pts = first_pts + i * i64::from(CHUNK_FRAMES);
+            let received = ObsNs(self.clock.load(Relaxed));
+            let media = PtsNs(pts * 1_000_000_000 / i64::from(RATE));
+            note_video_arrival(&self.shared, received, media, Some(media));
+            self.intake.handle_frame(
+                &self.shared,
+                &mut self.flags,
+                &audio_frame(pts, level),
+                AudioFrameMeta {
+                    tb: self.tb,
+                    received,
+                },
+            );
+            self.advance();
+        }
+    }
+
+    /// `chunks` ticks with nothing arriving.
+    fn idle(&mut self, chunks: usize) {
+        for _ in 0..chunks {
+            self.advance();
+        }
+    }
+
+    fn advance(&mut self) {
+        self.clock.fetch_add(CHUNK_NS, Relaxed);
+        while self.pump.pump_once() {}
+    }
 }
 
 /// AAC decodes 1024 frames at a time, which does not divide a 120ms target
