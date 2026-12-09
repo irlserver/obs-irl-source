@@ -133,20 +133,13 @@ impl AudioPump {
         match reset {
             PumpReset::ForgetLastSample => self.out_last.forget(),
             PumpReset::Timing => {
-                if matches!(self.fade, AudioFade::ShortIn | AudioFade::LowLatencyCutOut) {
-                    self.fade = AudioFade::None;
-                }
-                self.out_last = LastSample::default();
-                self.speed_carry.reset();
-                self.align_read_pending = false;
-                self.drain = DrainWatch::default();
+                // The clock stands down, so the next audio starts from silence.
+                self.set_short_fade_in();
+                self.forget_stream();
             }
             PumpReset::Connection => {
                 self.fade = AudioFade::StartRampIn;
-                self.out_last = LastSample::default();
-                self.speed_carry.reset();
-                self.align_read_pending = false;
-                self.drain = DrainWatch::default();
+                self.forget_stream();
                 self.hold_wait.reset();
             }
         }
@@ -451,6 +444,17 @@ Video stays in sync with it; check the sender's frame rate and clock",
         let pts_end = state.mapping.pts_end();
         finalize_audio_output(shared, state, timestamp, frames, (rate, pts_end));
         true
+    }
+
+    /// Drop what the pump carries over from the audio before a reset. The
+    /// speed resampler's filter history is the old stream's last samples, and
+    /// kept, it would play them at the start of the new one.
+    fn forget_stream(&mut self) {
+        self.speed_swr = None;
+        self.out_last = LastSample::default();
+        self.speed_carry.reset();
+        self.align_read_pending = false;
+        self.drain = DrainWatch::default();
     }
 
     fn set_short_fade_in(&mut self) {

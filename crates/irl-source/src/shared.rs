@@ -164,7 +164,8 @@ pub struct RunFlags {
 pub enum PumpReset {
     /// Format changed: forget the concealment tail sample.
     ForgetLastSample,
-    /// Audio/stream timing reset: reset pump timing state, keeping any connection ramp-in.
+    /// Audio/stream timing reset: reset pump timing state and fade the next audio
+    /// in, keeping any connection ramp-in.
     Timing,
     /// New connection or disconnect: reset all pump state including `hold_wait` and fade in.
     Connection,

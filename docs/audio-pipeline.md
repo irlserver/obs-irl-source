@@ -107,6 +107,8 @@ The thresholds are fixed constants (`IRL_SMALL_GAP_MS` 70ms, `IRL_LARGE_GAP_MS` 
 
 When the stream drops, the last audio chunk in the buffer gets a 50ms linear fade-out (gain ramp from 1.0 to 0.0). When the stream reconnects and audio resumes, the first chunk gets a matching fade-in. This prevents the sharp transient that sounds like a loud click/pop.
 
+A timeline reset (a new sender taking over the stream, or a sender that restarts) also starts the output again from silence. The first chunk after it gets a short fade-in, and the speed resampler starts empty, so the old stream's last samples do not play into the new one.
+
 ## Timestamp handling
 
 OBS expects audio timestamps in its system clock domain (`os_gettime_ns()`). Live streams use PTS values in a stream-local epoch, and decoded frames may occasionally arrive with missing or damaged timestamps. Passing these raw causes OBS to report "audio is lagging" and restart the source repeatedly.
