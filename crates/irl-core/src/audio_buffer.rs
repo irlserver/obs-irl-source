@@ -116,8 +116,14 @@ impl AudioBuffer {
     /// Update target and grow capacity if needed while preserving all queued audio.
     /// Never shrinks.
     pub fn resize(&mut self, target_ms: i32, max_ms: i32) {
-        self.max_samples = self.max_samples.max(capacity_samples(self.format, max_ms));
+        self.reserve(max_ms);
         self.target_ms = target_ms;
+    }
+
+    /// Grow capacity to what `max_ms` asks for, preserving all queued audio.
+    /// Never shrinks.
+    pub fn reserve(&mut self, max_ms: i32) {
+        self.max_samples = self.max_samples.max(capacity_samples(self.format, max_ms));
     }
 
     /// Drop everything queued.

@@ -290,11 +290,17 @@ fn ensure_buffer_format(shared: &Shared, fmt: AudioFormat) {
         return;
     }
     let mut state = shared.audio_state();
+    let max_ms = crate::audio::hold::buffer_max_ms(shared, &state);
     let mut guard = shared.audio_buf();
-    let wm = shared.hot.watermarks();
     match guard.as_mut() {
-        Some(buf) => buf.reconfigure(fmt, wm.max_ms),
-        None => *guard = Some(AudioBuffer::new(fmt, wm.target_ms, wm.max_ms)),
+        Some(buf) => buf.reconfigure(fmt, max_ms),
+        None => {
+            *guard = Some(AudioBuffer::new(
+                fmt,
+                shared.hot.watermarks().target_ms,
+                max_ms,
+            ));
+        }
     }
     drop(guard);
 

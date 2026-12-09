@@ -1677,6 +1677,31 @@ fn low_latency_audio_with_trailing_video_is_in_sync_from_the_first_frame() {
     report.assert_healthy();
 }
 
+/// A hold larger than the buffer a low-latency source starts with (four
+/// times Target Buffer plus headroom, about 1.3 s at the default). Low-latency
+/// mode primes only once the hold and its cushion are queued, so the buffer
+/// has to grow to fit the hold, or audio never starts.
+#[test]
+fn low_latency_audio_holds_for_video_more_than_a_second_behind() {
+    let report = Scenario::new(40)
+        .low_latency()
+        .video_lag(|_| 1500 * MS)
+        .run();
+    let all = report.assert_settled(0.0, 40.0);
+    report.print("low latency, video 1.5 s behind", &all);
+
+    let hold = report.last_stats().audio_hold_ms;
+    let lead_ms = (sample_pts_ns(AUDIO_FRAMES) / 1_000_000) as i32;
+    let cushion_ms = irl_core::timing::low_latency_cushion_ms(AUDIO_FRAMES as i32, RATE as u32);
+    assert!(
+        (hold - (1500 + consts::AUDIO_HOLD_MARGIN_MS - lead_ms - cushion_ms)).abs() <= 3,
+        "hold {hold}ms"
+    );
+    assert_eq!(report.video_delay_ms(0.0), 0..=0);
+    report.assert_nothing_dropped_after(0.0);
+    report.assert_healthy();
+}
+
 /// Without audio there is nothing to be in sync with: the video-only clock
 /// schedules each frame at its arrival, a tick of delay leaves room to
 /// decode it, and every frame goes out paced, a frame apart.

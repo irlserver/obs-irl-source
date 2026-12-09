@@ -117,6 +117,18 @@ pub fn reset_connection(shared: &Shared, state: &mut AudioState) {
     shared.conn.audio_hold_ms.store(0, Relaxed);
 }
 
+/// The `max_ms` the jitter buffer is sized for. Buffered mode folds the hold
+/// into the published watermarks. Low-latency mode publishes none, yet primes
+/// only once the hold plus its cushion is queued, so its buffer is sized for
+/// the hold here.
+pub fn buffer_max_ms(shared: &Shared, state: &AudioState) -> i32 {
+    if shared.cfg.low_latency_audio {
+        Watermarks::derive(shared.hot.user_target_ms() + state.hold_ms).max_ms
+    } else {
+        shared.hot.watermarks().max_ms
+    }
+}
+
 fn regulates(shared: &Shared) -> bool {
     !shared.cfg.low_latency_audio && shared.hot.adaptive_speed.load(Relaxed)
 }
@@ -162,6 +174,12 @@ fn apply(shared: &Shared, state: &mut AudioState, need: Need, change: HoldChange
 
     state.hold_ms = to_ms;
     shared.conn.audio_hold_ms.store(to_ms, Relaxed);
+    if shared.cfg.low_latency_audio {
+        let max_ms = buffer_max_ms(shared, state);
+        if let Some(buf) = shared.audio_buf().as_mut() {
+            buf.reserve(max_ms);
+        }
+    }
 
     let in_effect = if shared.cfg.low_latency_audio {
         String::new()
