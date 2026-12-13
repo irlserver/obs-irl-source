@@ -175,6 +175,8 @@ struct Scenario {
     sender_rate: f64,
     /// A stretch of OBS time, from the open, in which libobs renders nothing.
     render_stall: Option<RenderStall>,
+    /// OBS time the decoder spends on one frame.
+    decode_cost_ns: u64,
     events: Vec<(u64, Event)>,
 }
 
@@ -193,6 +195,7 @@ impl Scenario {
             audio_pes_frames: 1,
             sender_rate: 1.0,
             render_stall: None,
+            decode_cost_ns: 0,
             events: Vec::new(),
         }
     }
@@ -210,6 +213,13 @@ impl Scenario {
             start_ns,
             end_ns: start_ns + len_ms * MS,
         });
+        self
+    }
+
+    /// The decoder spends `ms` of OBS time on each frame, during which the
+    /// video thread does nothing else.
+    fn decode_cost(mut self, ms: u64) -> Self {
+        self.decode_cost_ns = ms * MS;
         self
     }
 
@@ -736,6 +746,9 @@ struct Sim {
     video: VideoThread,
     audio_out: AudioProbe,
     video_out: Arc<Mutex<VideoOut>>,
+    decoded: Arc<AtomicU64>,
+    decode_cost_ns: u64,
+    video_busy_until: u64,
 }
 
 impl Sim {
@@ -752,6 +765,7 @@ impl Sim {
         shared.flags.video_present.store(true, Relaxed);
 
         let clock = Arc::new(AtomicU64::new(START_NS));
+        let decoded = Arc::new(AtomicU64::new(0));
         let audio_out = AudioProbe::default();
         let pump = {
             let ns = Arc::clone(&clock);
@@ -766,24 +780,7 @@ impl Sim {
             stall: scenario.render_stall,
             ..VideoOut::default()
         }));
-        let sink = VideoProbe {
-            out: Arc::clone(&video_out),
-            clock: Arc::clone(&clock),
-            tick_ns: scenario.canvas_tick_ns(),
-        };
-        let tick = scenario.canvas_tick_ns();
-        let stall = scenario.render_stall;
-        let video = {
-            let ns = Arc::clone(&clock);
-            let render = Arc::clone(&clock);
-            VideoThread::with_sink(Arc::clone(&shared), Box::new(sink))
-                .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
-                .with_canvas_tick(Box::new(move || Some(tick)))
-                .with_render_tick(Box::new(move || {
-                    Some(ObsNs(last_render_tick(render.load(Relaxed), tick, stall)))
-                }))
-                .with_decode_stub(Box::new(|pkt| Some(stub_decode(pkt))))
-        };
+        let video = Self::video_thread(scenario, &shared, &clock, &video_out, &decoded);
 
         let mut intake = AudioIntake::default();
         intake.init_pts_repair(ffmpeg::NS_TIME_BASE);
@@ -799,7 +796,41 @@ impl Sim {
             video,
             audio_out,
             video_out,
+            decoded,
+            decode_cost_ns: scenario.decode_cost_ns,
+            video_busy_until: 0,
         }
+    }
+
+    /// The video thread on the virtual clock, handing frames to `video_out`
+    /// and counting what it decodes in `decoded`.
+    fn video_thread(
+        scenario: &Scenario,
+        shared: &Arc<Shared>,
+        clock: &Arc<AtomicU64>,
+        video_out: &Arc<Mutex<VideoOut>>,
+        decoded: &Arc<AtomicU64>,
+    ) -> VideoThread {
+        let tick = scenario.canvas_tick_ns();
+        let stall = scenario.render_stall;
+        let sink = VideoProbe {
+            out: Arc::clone(video_out),
+            clock: Arc::clone(clock),
+            tick_ns: tick,
+        };
+        let ns = Arc::clone(clock);
+        let render = Arc::clone(clock);
+        let decoded = Arc::clone(decoded);
+        VideoThread::with_sink(Arc::clone(shared), Box::new(sink))
+            .with_clock(Box::new(move || ObsNs(ns.load(Relaxed))))
+            .with_canvas_tick(Box::new(move || Some(tick)))
+            .with_render_tick(Box::new(move || {
+                Some(ObsNs(last_render_tick(render.load(Relaxed), tick, stall)))
+            }))
+            .with_decode_stub(Box::new(move |pkt| {
+                decoded.fetch_add(1, Relaxed);
+                Some(stub_decode(pkt))
+            }))
     }
 
     fn now(&self) -> u64 {
@@ -876,7 +907,13 @@ impl Sim {
     fn run_video_until_idle(&mut self, now: u64) -> u64 {
         let mut spins = 0;
         loop {
+            let before = self.decoded.load(Relaxed);
             let wait = self.video.run_once();
+            let busy = (self.decoded.load(Relaxed) - before) * self.decode_cost_ns;
+            if busy > 0 {
+                self.video_busy_until = now + busy;
+                return self.video_busy_until;
+            }
             let has_work = self.shared.video.has_work(self.video.pacing().has_room());
             if !wait.is_zero() && !has_work {
                 return now + wait.as_nanos() as u64;
@@ -901,7 +938,7 @@ impl Sim {
         let woken = published && !*mapped;
         *mapped = published;
         let has_work = self.shared.video.has_work(self.video.pacing().has_room());
-        if now >= *video_wake || woken || has_work {
+        if now >= self.video_busy_until && (now >= *video_wake || woken || has_work) {
             *video_wake = self.run_video_until_idle(now);
         }
     }
@@ -1792,4 +1829,23 @@ fn a_render_stall_mid_stream_leaves_no_offset() {
         report.assert_no_drift(&before, &after);
         report.assert_healthy();
     }
+}
+
+/// A video stall's backlog that takes the decoder a while to work through.
+/// Decoded in one pass, it kept the video thread from handing libobs a frame
+/// for as long as that took, libobs's play head stood still on the ticks that
+/// found its queue empty, and every frame after showed that much behind its
+/// sound for the rest of the connection.
+#[test]
+fn a_video_backlog_decoded_slowly_keeps_the_play_head_on_the_clock() {
+    let report = Scenario::new(40)
+        .fps(60)
+        .decode_cost(4)
+        .stall(20.0, 1500, Streams::Video)
+        .run();
+    let before = report.assert_settled(5.0, 20.0);
+    let after = report.assert_settled(25.0, 40.0);
+    report.print("1.5 s video stall, slow decode", &after);
+    report.assert_no_drift(&before, &after);
+    report.assert_healthy();
 }

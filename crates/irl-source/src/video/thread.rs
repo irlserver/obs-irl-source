@@ -222,6 +222,13 @@ impl VideoThread {
                 VideoMsg::Decoder(decoder) => self.adopt_decoder(*decoder),
                 VideoMsg::Packet(packet) => self.decode_one_packet(&shared, &packet),
             }
+            // Once anchored, libobs's queue holds about a tick of frames, and
+            // its play head stops for good on a tick that finds it empty. A
+            // backlog decoded in one pass would starve it for as long as the
+            // decoding takes, so frames go out between packets.
+            if self.play_head.is_anchored() {
+                break;
+            }
         }
     }
 
