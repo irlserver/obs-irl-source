@@ -174,6 +174,9 @@ pub const VIDEO_DELAY_MAX_MS: u64 = 5000;
 pub const VIDEO_DELAY_WINDOW_MS: u64 = 1000;
 /// Minimum late frames across the raise window.
 pub const VIDEO_DELAY_MIN_FRAMES: u32 = 3;
+/// Late frames that reached the plugin this many times faster than real time
+/// are a stall's backlog draining, not a sender running late.
+pub const VIDEO_DELAY_BACKLOG_PACE: i64 = 2;
 /// Arrival-floor liveness lookback (ms).
 pub const VIDEO_LIVE_LOOKBACK_MS: u64 = 250;
 /// Arrival-floor settled tolerance (ms).

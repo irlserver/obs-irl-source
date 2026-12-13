@@ -399,19 +399,19 @@ impl VideoThread {
     }
 
     fn observe_anchored_frame(&mut self, paced: &Paced, now: ObsNs, tick_ns: u64) {
-        let offset_ns = paced.offset_ns();
-        if let Some(raise) = self.delay.note(now, paced.pts, offset_ns, tick_ns) {
+        let arrival = FrameArrival {
+            now,
+            received: paced.received,
+            pts: paced.pts,
+            offset_ns: paced.offset_ns(),
+            tick_ns,
+        };
+        if let Some(raise) = self.delay.note(arrival) {
             self.floor_moved = true;
             self.pacing_reschedule();
             self.announce_delay_raise(raise, false);
         }
-        if let Some(relax) = self.delay.note_arrival(FrameArrival {
-            now,
-            received: paced.received,
-            pts: paced.pts,
-            offset_ns,
-            tick_ns,
-        }) {
+        if let Some(relax) = self.delay.note_arrival(arrival) {
             self.announce_delay_relax(relax);
         }
     }

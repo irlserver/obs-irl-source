@@ -1849,3 +1849,32 @@ fn a_video_backlog_decoded_slowly_keeps_the_play_head_on_the_clock() {
     report.assert_no_drift(&before, &after);
     report.assert_healthy();
 }
+
+/// A video stall of seconds hands its backlog to the decoder at once, and
+/// working through it takes the decoder over a second, so the late frames are
+/// handed over across the whole raise window. They reached the plugin together,
+/// far faster than real time: a backlog draining, not a sender whose video runs
+/// late, and no delay would have shown them in time. Raising the delay for them
+/// left the picture seconds behind the sound long after the backlog was gone
+/// (#51).
+#[test]
+fn a_long_video_stall_decoded_slowly_sets_no_video_delay() {
+    for low_latency in [false, true] {
+        let mut scenario =
+            Scenario::new(60)
+                .fps(60)
+                .decode_cost(4)
+                .stall(20.0, 6000, Streams::Video);
+        if low_latency {
+            scenario = scenario.low_latency();
+        }
+        let report = scenario.run();
+        let after = report.assert_settled(30.0, 60.0);
+        report.print(
+            &format!("6 s video stall, slow decode, low latency {low_latency}"),
+            &after,
+        );
+        assert_eq!(report.video_delay_ms(0.0), 0..=0);
+        report.assert_healthy();
+    }
+}

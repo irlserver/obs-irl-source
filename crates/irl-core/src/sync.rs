@@ -314,12 +314,30 @@ pub struct RampStep {
     pub done: bool,
 }
 
+/// Late frames handed over since `since`. `first` and `last` are the
+/// arrival and PTS of the first and last of them.
 #[derive(Debug, Clone, Copy)]
 struct LateWindow {
     since: ObsNs,
-    last: ObsNs,
+    first: (ObsNs, PtsNs),
+    last: (ObsNs, PtsNs),
     frames: u32,
     worst_ns: i64,
+}
+
+impl LateWindow {
+    /// Whether the late frames describe a sender whose video runs late, not
+    /// one burst. They must have reached the plugin across half the window,
+    /// and at no more than [`consts::VIDEO_DELAY_BACKLOG_PACE`] times real
+    /// time: a stall's backlog arrives faster than that, and takes as long to
+    /// decode as it takes, so when it is handed over says nothing.
+    fn recurring(&self, window_ns: u64, min_frames: u32) -> bool {
+        let arrived_ns = self.last.0.delta_ns(self.first.0);
+        let media_ns = self.last.1.delta_ns(self.first.1);
+        self.frames >= min_frames
+            && arrived_ns >= (window_ns / 2) as i64
+            && arrived_ns.saturating_mul(consts::VIDEO_DELAY_BACKLOG_PACE) >= media_ns
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -430,26 +448,27 @@ impl VideoDelay {
         )
     }
 
-    /// Post-anchor hand-over observation; raises only on recurring lateness.
-    pub fn note(
-        &mut self,
-        now: ObsNs,
-        pts: PtsNs,
-        offset_ns: i64,
-        tick_ns: u64,
-    ) -> Option<DelayRaise> {
-        let need_ns = now.offset_from_pts(pts);
-        let raise = self.expire(now, offset_ns, tick_ns);
-        if need_ns > offset_ns + self.delay_ns(offset_ns) as i64 {
+    /// Post-anchor observation of a handed-over frame; raises only on
+    /// recurring lateness, by the most a late frame missed its due time by.
+    /// A frame counts as late only if it reached the plugin too late to be
+    /// decoded by its due time: a decoder or libobs falling behind for a
+    /// moment hands frames over late that no delay would have helped.
+    pub fn note(&mut self, a: FrameArrival) -> Option<DelayRaise> {
+        let raise = self.expire(a.now, a.offset_ns, a.tick_ns);
+        let due_offset_ns = a.offset_ns + self.delay_ns(a.offset_ns) as i64;
+        let arrived_ns = a.received.offset_from_pts(a.pts) + a.tick_ns as i64;
+        if arrived_ns > due_offset_ns {
+            let arrival = (a.received, a.pts);
             let w = self.late_window.get_or_insert(LateWindow {
-                since: now,
-                last: now,
+                since: a.now,
+                first: arrival,
+                last: arrival,
                 frames: 0,
                 worst_ns: i64::MIN,
             });
-            w.last = now;
+            w.last = arrival;
             w.frames += 1;
-            w.worst_ns = w.worst_ns.max(need_ns);
+            w.worst_ns = w.worst_ns.max(a.now.offset_from_pts(a.pts));
         }
         raise
     }
@@ -461,9 +480,7 @@ impl VideoDelay {
             return None;
         }
         self.late_window = None;
-        let recurring =
-            w.frames >= self.min_frames && w.last.saturating_sub(w.since) >= self.window_ns / 2;
-        recurring
+        w.recurring(self.window_ns, self.min_frames)
             .then(|| self.raise_to(w.worst_ns, offset_ns, tick_ns, w.frames))
             .flatten()
     }
@@ -896,6 +913,42 @@ mod tests {
         let step = d.ramp(now.add_ns(10_000 * MS), 0.05, o).unwrap();
         assert!(step.done);
         assert_eq!(step.delay_ns, 0);
+    }
+
+    #[test]
+    fn video_delay_reads_a_backlog_as_no_lateness() {
+        let at = |ms: u64| ObsNs(ms * MS);
+        let pts = |i: u64| PtsNs((7_000 * MS + i * TICK) as i64);
+
+        // Three seconds of frames reach the plugin at once and take the
+        // decoder 1.4 s to work through: handed over late across the window.
+        let mut d = VideoDelay::default();
+        for i in 0..180 {
+            let raise = d.note(FrameArrival {
+                now: at(10_000).add_ns(i * 8 * MS),
+                received: at(10_000),
+                pts: pts(i),
+                offset_ns: 0,
+                tick_ns: TICK,
+            });
+            assert_eq!(raise, None);
+        }
+        assert_eq!(d.expire(at(15_000), 0, TICK), None);
+
+        // The same lateness at the sender's own pace is video running late.
+        let mut d = VideoDelay::default();
+        let mut raised = None;
+        for i in 0..120 {
+            let received = at(10_000).add_ns(i * TICK);
+            raised = raised.or(d.note(FrameArrival {
+                now: received,
+                received,
+                pts: pts(i),
+                offset_ns: 0,
+                tick_ns: TICK,
+            }));
+        }
+        assert!(raised.is_some_and(|r| r.to_ns >= 3_000 * MS), "{raised:?}");
     }
 
     #[test]
