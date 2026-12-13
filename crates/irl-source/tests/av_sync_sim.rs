@@ -130,6 +130,21 @@ struct Arrival {
     media: Media,
 }
 
+/// A new sender takes over the stream on a relay that keeps the plugin
+/// connected (#46, #51).
+#[derive(Clone, Copy, Debug)]
+struct Switch {
+    /// Capture time, from the open, at which the old sender stops.
+    at_ns: u64,
+    /// How long nothing is sent before the new sender starts.
+    gap_ns: u64,
+    /// Where the new sender's timeline starts against the old one's: the
+    /// samples it skips, negative for a timeline behind.
+    jump_samples: i64,
+    /// How much later than its video the new sender's audio starts.
+    audio_late_ns: u64,
+}
+
 /// A change made to the running source.
 enum Event {
     /// The user edits Target Buffer.
@@ -175,6 +190,7 @@ struct Scenario {
     sender_rate: f64,
     /// A stretch of OBS time, from the open, in which libobs renders nothing.
     render_stall: Option<RenderStall>,
+    switch: Option<Switch>,
     /// OBS time the decoder spends on one frame.
     decode_cost_ns: u64,
     events: Vec<(u64, Event)>,
@@ -195,6 +211,7 @@ impl Scenario {
             audio_pes_frames: 1,
             sender_rate: 1.0,
             render_stall: None,
+            switch: None,
             decode_cost_ns: 0,
             events: Vec::new(),
         }
@@ -279,6 +296,33 @@ impl Scenario {
         self
     }
 
+    /// At `at_s` the sender goes quiet for `gap_ms`, then a new sender
+    /// starts `jump_ms` along the timeline from where the old one would have
+    /// been, its audio `audio_late_ms` after its video.
+    fn switch(mut self, at_s: f64, gap_ms: u64, jump_ms: i64, audio_late_ms: u64) -> Self {
+        self.switch = Some(Switch {
+            at_ns: (at_s * SEC as f64) as u64,
+            gap_ns: gap_ms * MS,
+            jump_samples: jump_ms * i64::from(RATE) / 1000,
+            audio_late_ns: audio_late_ms * MS,
+        });
+        self
+    }
+
+    /// How a packet captured `capture_ns` after the open fares across a
+    /// sender switch: `None` if no sender sends it, else the samples its
+    /// timeline is moved by.
+    fn across_switch(&self, capture_ns: u64, audio: bool) -> Option<i64> {
+        let Some(s) = self.switch else {
+            return Some(0);
+        };
+        if capture_ns < s.at_ns {
+            return Some(0);
+        }
+        let starts = s.at_ns + s.gap_ns + if audio { s.audio_late_ns } else { 0 };
+        (capture_ns >= starts).then_some(s.jump_samples)
+    }
+
     fn at(mut self, at_s: f64, event: Event) -> Self {
         self.events.push(((at_s * SEC as f64) as u64, event));
         self
@@ -327,6 +371,9 @@ impl Scenario {
                 let pes = self.audio_pes_frames * AUDIO_FRAMES;
                 let last = first + (n - first) / pes * pes + pes - AUDIO_FRAMES;
                 let sent = self.on_obs_clock(sample_pts_ns(last) - FIRST_PTS_NS) as u64;
+                let Some(jump) = self.across_switch(capture, true) else {
+                    continue;
+                };
                 let Some(at) = self.through_stalls(START_NS + sent + NET_NS, false) else {
                     continue;
                 };
@@ -334,7 +381,7 @@ impl Scenario {
                 out.push(Arrival {
                     at_ns: last_at,
                     capture_ns: START_NS + capture,
-                    media: Media::Audio(n),
+                    media: Media::Audio(n + jump),
                 });
             }
         }
@@ -353,6 +400,9 @@ impl Scenario {
             if let Some((_, speedup)) = self.relay_backlog {
                 at = at.max(START_NS + NET_NS + k * frame / speedup);
             }
+            let Some(jump) = self.across_switch(capture.saturating_sub(START_NS), false) else {
+                continue;
+            };
             let Some(at) = self.through_stalls(at, true) else {
                 continue;
             };
@@ -360,7 +410,7 @@ impl Scenario {
             out.push(Arrival {
                 at_ns: last_at,
                 capture_ns: capture,
-                media: Media::Video(FIRST_PTS_NS + offset),
+                media: Media::Video(FIRST_PTS_NS + offset + sample_pts_ns(jump)),
             });
         }
 
@@ -1916,4 +1966,21 @@ fn a_video_delay_of_seconds_no_frame_needs_goes_at_once() {
     println!("video 4 s behind, then caught up: in sync {resynced_s:.2}s after it");
     assert_eq!(report.video_delay_ms(70.0), 0..=0);
     report.assert_healthy();
+}
+
+/// A new sender takes over a live connection with its timeline 1.5 s behind
+/// the old one, its video ahead of its audio. Until its audio arrives, its
+/// video pairs with the old sender's audio and reads a second behind it.
+/// Low-latency mode never lowers its hold while the connection lasts, so that
+/// one reading kept the audio a second late for good (#51).
+#[test]
+fn a_new_sender_just_behind_the_old_timeline_leaves_the_low_latency_hold_alone() {
+    let report = Scenario::new(60)
+        .low_latency()
+        .switch(20.0, 500, -1500, 300)
+        .run();
+    let before = report.stats_at(19.0).audio_hold_ms;
+    let after = report.last_stats().audio_hold_ms;
+    println!("hold {before}ms before the switch, {after}ms after");
+    assert_eq!(after, before);
 }

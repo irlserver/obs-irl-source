@@ -80,6 +80,8 @@ struct Sim {
     /// audio chunk, in mux order, as it does for real: the receiver's skew
     /// reading is driven from here, the decoder is not.
     video_skew_ns: Option<i64>,
+    /// The last video DTS sent.
+    last_video_dts: Option<i64>,
 }
 
 impl Sim {
@@ -128,6 +130,7 @@ impl Sim {
             chunk_debt: 0.0,
             delivered: Vec::new(),
             video_skew_ns: None,
+            last_video_dts: None,
         }
     }
 
@@ -212,7 +215,12 @@ impl Sim {
                     },
                 );
                 self.delivered.push(pts);
-                if let Some(skew) = self.video_skew_ns {
+                // Video timestamps never run backwards: video that falls
+                // further behind pauses until its audio is that far ahead.
+                if let Some(skew) = self.video_skew_ns
+                    && self.last_video_dts.is_none_or(|last| pts - skew > last)
+                {
+                    self.last_video_dts = Some(pts - skew);
                     hold::observe_video_packet(
                         &self.shared,
                         ObsNs(self.now_ns()),
