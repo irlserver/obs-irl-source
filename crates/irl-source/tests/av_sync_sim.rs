@@ -1878,3 +1878,42 @@ fn a_long_video_stall_decoded_slowly_sets_no_video_delay() {
         report.assert_healthy();
     }
 }
+
+/// Video falls 4 s behind its audio after low-latency audio has started, so
+/// only the video delay can cover it, then catches up at once. Slewing a delay
+/// of seconds off at the Catch-Up Speed keeps the picture seconds behind the
+/// sound for over a minute, so once no frame has needed it for the relax window
+/// the delay goes at once, and only what frames still needed slews.
+#[test]
+fn a_video_delay_of_seconds_no_frame_needs_goes_at_once() {
+    let report = Scenario::new(90)
+        .fps(60)
+        .low_latency()
+        .video_lag(lag_profile(&[
+            (10.0, 0.0),
+            (15.0, 4000.0),
+            (30.0, 4000.0),
+            (30.5, 0.0),
+        ]))
+        .run();
+    assert!(report.stats_at(30.0).video_delay_ms >= 3900);
+
+    let jump_ms = consts::VIDEO_DELAY_JUMP_MIN_MS;
+    let jumps = report
+        .stats
+        .windows(2)
+        .filter(|p| p[0].video_delay_ms >= p[1].video_delay_ms + jump_ms)
+        .count();
+    assert_eq!(jumps, 1, "the delay goes in one jump");
+
+    let resynced_s = report.resynced_after(30.0, 90.0);
+    assert!(
+        resynced_s <= 35.0,
+        "in sync {resynced_s:.2}s after the catch-up"
+    );
+    let after = report.assert_settled(70.0, 90.0);
+    report.print("video 4 s behind, then caught up", &after);
+    println!("video 4 s behind, then caught up: in sync {resynced_s:.2}s after it");
+    assert_eq!(report.video_delay_ms(70.0), 0..=0);
+    report.assert_healthy();
+}

@@ -7,7 +7,8 @@ use std::time::Duration;
 use ffmpeg::{AVPixelFormat, Frame, FramePool, Scaler};
 use irl_core::pacing::{DueVerdict, PacingQueue};
 use irl_core::{
-    DelayRaise, DelayRelax, FrameArrival, ObsNs, PtsNs, VideoDelay, WaitGate, WaitStatus, consts,
+    DelayRaise, DelayRelax, FrameArrival, ObsNs, PtsNs, RelaxPace, VideoDelay, WaitGate,
+    WaitStatus, consts,
 };
 
 use crate::shared::{ConnectionEnd, Shared, TimedPacket, VideoDecoder, VideoMsg};
@@ -388,6 +389,9 @@ impl VideoThread {
             let Some(paced) = self.pacing.pop() else {
                 return false;
             };
+            if anchored && self.delay.stale(paced.pts) {
+                continue;
+            }
             if anchored {
                 self.observe_anchored_frame(&paced, now, tick_ns);
                 if self.pacing.next_due().is_some_and(|next| next <= now) {
@@ -640,6 +644,16 @@ impl VideoThread {
             return;
         }
         self.floor_moved = true;
+        if relax.pace == RelaxPace::Jump {
+            self.pacing_reschedule();
+            irl_info!(
+                "No frame in the last {}s needed more than {}ms of the {}ms video delay; dropping the frames it holds to bring video back in step with its audio",
+                consts::VIDEO_DELAY_RELAX_WINDOW_MS / 1000,
+                relax.to_ns / 1_000_000,
+                relax.from_ns / 1_000_000
+            );
+            return;
+        }
         irl_info!(
             "No frame in the last {}s needed more than {}ms of the {}ms video delay; playing video {:.0}% fast until it is back in step with its audio",
             consts::VIDEO_DELAY_RELAX_WINDOW_MS / 1000,

@@ -281,13 +281,26 @@ pub struct DelayRaise {
     pub capped: bool,
 }
 
-/// Relax slew started because a full window needed less floor.
+/// How the picture gets back to its audio once a delay is no longer needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaxPace {
+    /// Video plays at the Catch-Up Speed until the delay is gone.
+    Slew,
+    /// The delay goes at once and the frames it held are dropped: a delay of
+    /// [`consts::VIDEO_DELAY_JUMP_MIN_MS`] or more would take minutes to slew
+    /// off, out of sync all the while.
+    Jump,
+}
+
+/// A relax started because a full window needed less floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelayRelax {
     /// Current delay (ns).
     pub from_ns: u64,
-    /// Target delay at end of slew (ns).
+    /// Delay once the relax is done (ns).
     pub to_ns: u64,
+    /// Slew or jump.
+    pub pace: RelaxPace,
 }
 
 /// Arrival metadata of one handed-over video frame for relax observation.
@@ -372,6 +385,10 @@ pub struct VideoDelay {
     min_frames: u32,
     late_window: Option<LateWindow>,
     relax_min_ns: u64,
+    jump_min_ns: u64,
+    /// Frames before this PTS were held by a delay that jumped away: they are
+    /// dropped, and say nothing about the delay.
+    stale_before: Option<PtsNs>,
     needs: TimedSpan,
     live: ArrivalFloor,
 }
@@ -386,6 +403,8 @@ impl VideoDelay {
             min_frames,
             late_window: None,
             relax_min_ns: consts::VIDEO_DELAY_RELAX_MIN_MS * 1_000_000,
+            jump_min_ns: consts::VIDEO_DELAY_JUMP_MIN_MS * 1_000_000,
+            stale_before: None,
             needs: TimedSpan::highest_only(
                 consts::VIDEO_DELAY_RELAX_WINDOW_MS * 1_000_000,
                 window_ns,
@@ -417,8 +436,14 @@ impl VideoDelay {
     pub fn reset(&mut self) {
         self.floor = DelayFloor::None;
         self.late_window = None;
+        self.stale_before = None;
         self.forget_needs();
         self.live.reset();
+    }
+
+    /// Whether a frame at `pts` was held by a delay that has since jumped away.
+    pub fn stale(&self, pts: PtsNs) -> bool {
+        self.stale_before.is_some_and(|before| pts < before)
     }
 
     /// Record a video packet arrival for the liveness check.
@@ -485,7 +510,7 @@ impl VideoDelay {
             .flatten()
     }
 
-    /// Record arrival margin of a handed-over frame; starts a relax slew once a
+    /// Record arrival margin of a handed-over frame; starts a relax once a
     /// full continuous relax window needed strictly less floor.
     pub fn note_arrival(&mut self, a: FrameArrival) -> Option<DelayRelax> {
         let tick = a.tick_ns as i64;
@@ -508,29 +533,62 @@ impl VideoDelay {
             };
         }
 
-        let status = self.needs.push(a.now, need_ns);
-
-        let DelayFloor::Steady { floor_ns } = self.floor else {
-            return None;
-        };
-        if status != SpanStatus::Ready {
+        if self.needs.push(a.now, need_ns) != SpanStatus::Ready {
             return None;
         }
         let to_ns = self.needs.high()? + tick;
-        if floor_ns <= to_ns.saturating_add(self.relax_min_ns as i64) {
-            return None;
+        let from_ns = self.delay_ns(a.offset_ns);
+        let target_ns = to_ns
+            .saturating_sub(a.offset_ns)
+            .clamp(0, self.max_ns as i64) as u64;
+        let jump = from_ns.saturating_sub(target_ns) >= self.jump_min_ns;
+        match self.floor {
+            DelayFloor::None => None,
+            DelayFloor::Slewing { .. } if jump => Some(self.jump(a, to_ns, from_ns, target_ns)),
+            DelayFloor::Slewing {
+                floor_ns,
+                to_ns: slewing_to_ns,
+                at,
+            } => {
+                self.floor = DelayFloor::Slewing {
+                    floor_ns,
+                    to_ns: to_ns.min(slewing_to_ns),
+                    at,
+                };
+                None
+            }
+            DelayFloor::Steady { floor_ns }
+                if floor_ns <= to_ns.saturating_add(self.relax_min_ns as i64) =>
+            {
+                None
+            }
+            DelayFloor::Steady { .. } if jump => Some(self.jump(a, to_ns, from_ns, target_ns)),
+            DelayFloor::Steady { floor_ns } => {
+                self.floor = DelayFloor::Slewing {
+                    floor_ns,
+                    to_ns,
+                    at: a.now,
+                };
+                Some(DelayRelax {
+                    from_ns,
+                    to_ns: target_ns,
+                    pace: RelaxPace::Slew,
+                })
+            }
         }
-        self.floor = DelayFloor::Slewing {
-            floor_ns,
+    }
+
+    /// Drop the floor to `floor_ns` at once; the frames it held are stale.
+    fn jump(&mut self, a: FrameArrival, floor_ns: i64, from_ns: u64, to_ns: u64) -> DelayRelax {
+        self.floor = DelayFloor::Steady { floor_ns };
+        self.late_window = None;
+        let due_now_ns = a.offset_ns + to_ns as i64 + a.tick_ns as i64;
+        self.stale_before = Some(PtsNs(a.now.offset_from_pts(PtsNs(due_now_ns))));
+        DelayRelax {
+            from_ns,
             to_ns,
-            at: a.now,
-        };
-        Some(DelayRelax {
-            from_ns: self.delay_ns(a.offset_ns),
-            to_ns: to_ns
-                .saturating_sub(a.offset_ns)
-                .clamp(0, self.max_ns as i64) as u64,
-        })
+            pace: RelaxPace::Jump,
+        }
     }
 
     /// Advance an active relax slew to `now` at `rate`.

@@ -187,6 +187,9 @@ pub const VIDEO_LIVE_MAX_WAIT_MS: u64 = 2000;
 pub const VIDEO_DELAY_RELAX_WINDOW_MS: u64 = 10_000;
 /// Minimum surplus required to start a relax slew (ms).
 pub const VIDEO_DELAY_RELAX_MIN_MS: u64 = 50;
+/// Unneeded on-screen video delay from which the picture jumps back to its
+/// audio instead of slewing at the Catch-Up Speed (ms).
+pub const VIDEO_DELAY_JUMP_MIN_MS: u64 = 3000;
 /// Margin added to audio hold (ms).
 pub const AUDIO_HOLD_MARGIN_MS: i32 = 100;
 /// Ceiling on audio hold (ms).
