@@ -249,6 +249,11 @@ impl AudioPump {
         if super::hold::prime_may_wait(shared, state, &mut self.hold_wait, ctx.now) {
             return false;
         }
+        let peek = if ctx.low_latency {
+            trim_low_latency_backlog(shared, state.hold_ms, peek, ctx)
+        } else {
+            peek
+        };
         state.clock.restart(ctx.now.add_ns(ctx.chunk_ns));
         self.align_read_pending = true;
         irl_info!(
@@ -489,12 +494,9 @@ Video stays in sync with it; check the sender's frame rate and clock",
         ctx: CycleCtx,
     ) -> i32 {
         if self.fade == AudioFade::LowLatencyCutOut {
-            let chunk_ms = (ctx.chunk_ns / 1_000_000) as i32;
-            let keep_ms = ctx.ll_target_ms + chunk_ms;
-            let (trimmed, post) = shared
-                .audio_buf()
-                .as_mut()
-                .map_or((0, None), |buf| buf.trim_to_keep_ms(keep_ms, 1));
+            let (trimmed, post) = shared.audio_buf().as_mut().map_or((0, None), |buf| {
+                buf.trim_to_keep_ms(low_latency_keep_ms(ctx), 1)
+            });
             if trimmed > 0 {
                 shared
                     .conn
@@ -510,7 +512,7 @@ Video stays in sync with it; check the sender's frame rate and clock",
                 fill_ms = post_ms;
             }
             self.fade = AudioFade::ShortIn;
-        } else if ctx.low_latency && fill_ms > consts::AUDIO_LL_MAX_FILL_MS + hold_ms {
+        } else if ctx.low_latency && low_latency_backlog(fill_ms, hold_ms) {
             self.fade = AudioFade::LowLatencyCutOut;
         }
         fill_ms
@@ -598,6 +600,46 @@ fn apply_output_speed(
         .convert(&mut scratch[..need], max_out, input, in_frames)
         .ok()?;
     (got > 0).then_some(got)
+}
+
+/// What Low Latency Audio keeps of a backlog: its target and a chunk.
+fn low_latency_keep_ms(ctx: CycleCtx) -> i32 {
+    ctx.ll_target_ms + (ctx.chunk_ns / 1_000_000) as i32
+}
+
+/// Whether Low Latency Audio holds more than its cap.
+fn low_latency_backlog(fill_ms: i32, hold_ms: i32) -> bool {
+    fill_ms > consts::AUDIO_LL_MAX_FILL_MS + hold_ms
+}
+
+/// Drop a backlog Low Latency Audio would cut as soon as it played, before it
+/// plays: a slow probe or a relay's backlog hands the first second or more
+/// over at once. Unheard, it needs no fade, and playback starts at the live
+/// edge rather than a cut away from it.
+fn trim_low_latency_backlog(
+    shared: &Shared,
+    hold_ms: i32,
+    peek: BufferState,
+    ctx: CycleCtx,
+) -> BufferState {
+    if !low_latency_backlog(peek.fill_ms, hold_ms) {
+        return peek;
+    }
+    let Some((trimmed, Some(post))) = shared
+        .audio_buf()
+        .as_mut()
+        .map(|buf| buf.trim_to_keep_ms(low_latency_keep_ms(ctx), 1))
+    else {
+        return peek;
+    };
+    irl_info!(
+        "Low-latency audio: dropped {}ms of backlog before playback (fill {}ms, now {}ms)",
+        peek.fill_ms - post.fill_ms,
+        peek.fill_ms,
+        post.fill_ms
+    );
+    debug_assert!(trimmed > 0);
+    post
 }
 
 fn maybe_trim_hidden_backlog(

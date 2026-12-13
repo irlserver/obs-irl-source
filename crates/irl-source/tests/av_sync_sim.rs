@@ -1487,14 +1487,15 @@ fn low_latency_audio_follows_a_sender_off_the_obs_clock() {
     }
 }
 
-/// A stall's backlog in Low Latency Audio is cut rather than played out
+/// A stall's backlog in Low Latency Audio is dropped rather than played out
 /// fast: latency wins there. A stall shorter than the output clock's lag
 /// limit leaves no backlog, since the clock catches up on what arrives, so
 /// this one is longer: the empty input stands the clock down (counted as an
-/// underrun, and the one new clock line in the run), playback primes again on
-/// the burst, and the cut takes the rest. Sync comes back with the audio.
+/// underrun, and the one new clock line in the run), and playback primes
+/// again at the live edge of the burst, so none of the backlog is heard. Sync
+/// comes back with the audio.
 #[test]
-fn low_latency_audio_cuts_a_stall_backlog_and_stays_in_sync() {
+fn low_latency_audio_drops_a_stall_backlog_and_stays_in_sync() {
     let report = Scenario::new(40)
         .low_latency()
         .stall(15.0, 600, Streams::Both)
@@ -1504,7 +1505,10 @@ fn low_latency_audio_cuts_a_stall_backlog_and_stays_in_sync() {
     report.print("low latency stall", &after);
     report.assert_no_drift(&before, &after);
     report.assert_play_head_on_the_clock();
-    assert!(report.audible_skipped > 0, "the backlog was not cut");
+    assert_eq!(
+        report.audible_skipped, 0,
+        "the backlog played, then was cut"
+    );
     assert_eq!(report.last_stats().underruns, 1, "one stand-down");
     assert_eq!(report.restarts, 0);
 }
@@ -1983,4 +1987,26 @@ fn a_new_sender_just_behind_the_old_timeline_leaves_the_low_latency_hold_alone()
     let after = report.last_stats().audio_hold_ms;
     println!("hold {before}ms before the switch, {after}ms after");
     assert_eq!(after, before);
+}
+
+/// A low-latency connection whose first 1.5 s arrive at once, as a slow
+/// probe or a relay's backlog hands them over. Audio primes at the live edge:
+/// priming on the backlog and cutting it straight after played a fade out
+/// and in at the very start, and left `av_drift` reading the cut as latency
+/// lost for the rest of the connection.
+#[test]
+fn low_latency_audio_starts_at_the_live_edge_of_a_startup_backlog() {
+    let report = Scenario::new(30)
+        .low_latency()
+        .stall(0.0, 1500, Streams::Both)
+        .run();
+    let after = report.assert_settled(3.0, 30.0);
+    report.print("low latency startup backlog", &after);
+    assert_eq!(
+        report.audible_skipped, 0,
+        "the backlog was played, then cut"
+    );
+    let drift_ms = report.last_stats().av_drift_ms;
+    assert!(drift_ms.abs() <= 30, "av_drift {drift_ms}ms");
+    report.assert_healthy();
 }

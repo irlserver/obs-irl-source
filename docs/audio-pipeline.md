@@ -31,7 +31,7 @@ Low-latency mode uses a shorter path:
 decode -> PTS repair -> minimal buffer -> OBS output
 ```
 
-In that mode the plugin still repairs discontinuities and keeps monotonic OBS-facing timestamps, but it starts playback once a single chunk (plus any audio hold) is queued. Its speed control keeps only the integral trim and the deadband slope (±0.2%), so it follows a sender whose clock runs fast or slow and corrects nothing audibly. The chunk of cushion is what lets it see a slow sender: a level that rests at zero can only rise. A backlog above 100 ms plus the hold is cut, with a fade out before the cut and a fade in after it, and the cut is logged.
+In that mode the plugin still repairs discontinuities and keeps monotonic OBS-facing timestamps, but it starts playback once a single chunk (plus any audio hold) is queued. Its speed control keeps only the integral trim and the deadband slope (±0.2%), so it follows a sender whose clock runs fast or slow and corrects nothing audibly. The chunk of cushion is what lets it see a slow sender: a level that rests at zero can only rise. A backlog above 100 ms plus the hold is cut, with a fade out before the cut and a fade in after it, and the cut is logged. A backlog already there when playback primes, at the start or after a stall, is dropped before it plays instead, since nothing of it has been heard.
 
 ### 1. Jitter buffer (absorbs short-term network jitter)
 
