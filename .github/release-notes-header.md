@@ -4,7 +4,7 @@ One download per platform (Windows also gets an installer), and it works on OBS 
 
 ### Windows
 
-Run `-windows-x64-setup.exe`. It installs into `C:\ProgramData\obs-studio\plugins`, checks the OBS version it finds from the registry, closes OBS if it is running, and registers an entry in Add or Remove Programs. It also removes the copy that releases up to 2.2 put in the OBS folder. The installer is unsigned, so SmartScreen asks for a confirmation the first time.
+Run `obs-irl-source-windows-x64-setup.exe`. It installs into `C:\ProgramData\obs-studio\plugins`, checks the OBS version it finds from the registry, closes OBS if it is running, and registers an entry in Add or Remove Programs. It also removes the copy that releases up to 2.2 put in the OBS folder. The installer is unsigned, so SmartScreen asks for a confirmation the first time.
 
 Prefer to do it by hand? Use the zip instead:
 

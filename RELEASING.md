@@ -21,18 +21,17 @@ Releases are tag driven. Pushing a tag `vX.Y.Z` runs `.github/workflows/release.
 
 4. Wait for the Release workflow to finish. It creates a draft release containing:
 
-   * `obs-irl-source-X.Y.Z-linux-x64.tar.gz` (extract into `~/.local/share/obs-studio/plugins/` for OBS 33, `~/.config/obs-studio/plugins/` for OBS 32)
-   * `obs-irl-source-X.Y.Z-windows-x64.zip` (extract into `C:\ProgramData\obs-studio\plugins\`)
-   * `obs-irl-source-X.Y.Z-windows-x64-setup.exe` (same payload as the zip, installed by `installer/obs-irl-source.iss`)
-   * `obs-irl-source-X.Y.Z-macos-arm64.zip` (extract into `~/Library/Application Support/obs-studio/plugins/`)
-   * `obs-irl-source_X.Y.Z_amd64.deb`
-   * `obs-irl-source-X.Y.Z-source.tar.gz`
-   * a copy of each download except the source tarball without the version in its name, such as `obs-irl-source-windows-x64-setup.exe`
+   * `obs-irl-source-linux-x64.tar.gz` (extract into `~/.local/share/obs-studio/plugins/` for OBS 33, `~/.config/obs-studio/plugins/` for OBS 32)
+   * `obs-irl-source-windows-x64.zip` (extract into `C:\ProgramData\obs-studio\plugins\`)
+   * `obs-irl-source-windows-x64-setup.exe` (same payload as the zip, installed by `installer/obs-irl-source.iss`)
+   * `obs-irl-source-macos-arm64.zip` (extract into `~/Library/Application Support/obs-studio/plugins/`)
+   * `obs-irl-source_amd64.deb`
+   * `obs-irl-source-source.tar.gz`
    * `sha256sums.txt`
 
    The archives are staged by `scripts/package.sh`, so a maintainer can reproduce any of them locally from a `cargo build --release`.
 
-   The copies without a version exist so that `https://github.com/irlserver/obs-irl-source/releases/latest/download/<name>` always points at the newest published release. irlserver.com links to them directly, so keep those names stable.
+   No file name carries the version, so `https://github.com/irlserver/obs-irl-source/releases/latest/download/<name>` always points at the newest published release. irlserver.com links to them directly, so keep those names stable. The version is in the release title and tag, and inside each package.
 
    The release body starts with install instructions (from `.github/release-notes-header.md`) followed by a changelog built from the commits since the previous tag.
 

@@ -45,7 +45,7 @@ Download from [Releases](../../releases). There is one archive per platform and 
 
 ### Windows
 
-Run `obs-irl-source-<version>-windows-x64-setup.exe`. It installs into `C:\ProgramData\obs-studio\plugins`, checks the OBS version it finds from the registry, closes OBS if it is running, and can be removed again from Add or Remove Programs. It also removes the copy that releases up to 2.2 put in the OBS folder.
+Run `obs-irl-source-windows-x64-setup.exe`. It installs into `C:\ProgramData\obs-studio\plugins`, checks the OBS version it finds from the registry, closes OBS if it is running, and can be removed again from Add or Remove Programs. It also removes the copy that releases up to 2.2 put in the OBS folder.
 
 Or, from the zip:
 

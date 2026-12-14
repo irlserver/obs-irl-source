@@ -10,9 +10,11 @@
 # <artifact-dir> holds the binary as cargo names it (libobs_irl_source.so,
 # obs_irl_source.dll, libobs_irl_source.dylib); this script renames it and
 # stages the platform's install layout, so an archive extracts straight into
-# place with no further renaming. The version defaults to the workspace
-# version in Cargo.toml, which is the single source of truth (release.yml
-# checks the pushed tag against it).
+# place with no further renaming. File names carry no version, so
+# releases/latest/download/<name> always links the newest release. The
+# version goes inside the packages (the macOS Info.plist, the deb's control
+# file) and defaults to the workspace version in Cargo.toml, which is the
+# single source of truth (release.yml checks the pushed tag against it).
 #
 # OBS 33 scans a plugin folder for `<name>/<name>.<ext>` and flags anything
 # found through the older `bin/64bit` layout as Legacy, which OBS 34 stops
@@ -81,7 +83,7 @@ linux)
 	# Extracts into ~/.local/share/obs-studio/plugins/ (OBS 33 and newer) or
 	# ~/.config/obs-studio/plugins/ (OBS 32). The OBS 32 copy is a symlink,
 	# which dlopen follows, so the archive carries the binary once.
-	archive="${out_dir}/obs-irl-source-${version}-linux-x64.tar.gz"
+	archive="${out_dir}/obs-irl-source-linux-x64.tar.gz"
 	mkdir -p "${staging}/obs-irl-source/bin/64bit"
 	cp "$(artifact libobs_irl_source.so)" "${staging}/obs-irl-source/obs-irl-source.so"
 	ln -s ../../obs-irl-source.so "${staging}/obs-irl-source/bin/64bit/obs-irl-source.so"
@@ -93,7 +95,7 @@ windows)
 	# both scan. A zip holds no symlinks, so the DLL is in it twice. No
 	# w32-pthreads.dll: the Rust plugin never calls pthreads, which is what the
 	# C build needed it for.
-	archive="${out_dir}/obs-irl-source-${version}-windows-x64.zip"
+	archive="${out_dir}/obs-irl-source-windows-x64.zip"
 	mkdir -p "${staging}/obs-irl-source/bin/64bit"
 	cp "$(artifact obs_irl_source.dll)" "${staging}/obs-irl-source/obs-irl-source.dll"
 	cp "$(artifact obs_irl_source.dll)" "${staging}/obs-irl-source/bin/64bit/obs-irl-source.dll"
@@ -106,7 +108,7 @@ macos)
 	# OBS on macOS only scans .plugin bundles — its module path is
 	# %module%.plugin/Contents/MacOS with an extensionless binary — so this
 	# must be a bundle, not the Linux-style bin/ directory.
-	archive="${out_dir}/obs-irl-source-${version}-macos-arm64.zip"
+	archive="${out_dir}/obs-irl-source-macos-arm64.zip"
 	bundle="${staging}/obs-irl-source.plugin"
 	mkdir -p "${bundle}/Contents/MacOS"
 	cp "$(artifact libobs_irl_source.dylib)" "${bundle}/Contents/MacOS/obs-irl-source"
@@ -120,7 +122,7 @@ macos)
 	# Mac and re-uploads. Notarization additionally needs
 	# NOTARIZE_APPLE_ID / NOTARIZE_PASSWORD / NOTARIZE_TEAM_ID.
 	if [[ $(uname -s) == Darwin ]]; then
-		dsym="${out_dir}/obs-irl-source-${version}-macos-arm64.dSYM.tar.gz"
+		dsym="${out_dir}/obs-irl-source-macos-arm64.dSYM.tar.gz"
 		if command -v dsymutil >/dev/null; then
 			dsymutil "${bundle}/Contents/MacOS/obs-irl-source" \
 				-o "${staging}/obs-irl-source.dSYM"
@@ -147,7 +149,7 @@ deb)
 	# obs-plugins in both places, which 33 flags as Legacy. The OBS 32 paths
 	# are symlinks to the OBS 33 ones.
 	command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
-	deb="${out_dir}/obs-irl-source_${version}_amd64.deb"
+	deb="${out_dir}/obs-irl-source_amd64.deb"
 	pkgroot="${staging}/pkg"
 	libdir="${pkgroot}/usr/lib/x86_64-linux-gnu/obs-modules/plugins"
 	datadir="${pkgroot}/usr/share/obs/obs-modules/plugins/obs-irl-source"
