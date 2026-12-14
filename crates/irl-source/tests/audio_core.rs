@@ -792,9 +792,47 @@ fn intake_discards_warmup_then_buffers_decoded_audio() {
     assert_eq!(buf.format().channels() as i32, CHANNELS);
 }
 
+/// A new sender whose audio has another channel count than the old one's
+/// and starts on a new timeline. The format change re-arms the warm-up
+/// discard, and the timeline reset on that first frame must still reach the
+/// video delay and the lip-sync hold: dropped with the frame, they kept
+/// measuring against the old sender and held video back 5 s (#51).
+#[test]
+fn intake_resets_the_timeline_on_a_frame_that_changes_the_format() {
+    let shared = make_shared(PumpMode::LowLatencyAdaptive);
+    let tb = ffmpeg::Rational::new(1, RATE);
+    let mut intake = AudioIntake::default();
+    intake.init_pts_repair(tb);
+    let mut flags = ReceiverFlags::default();
+    let meta = |i: i64| AudioFrameMeta {
+        tb,
+        received: ObsNs(i as u64 * CHUNK_NS),
+    };
+
+    for i in 0..20 {
+        let frame = audio_frame(i * CHUNK_FRAMES as i64, 0.75);
+        intake.handle_frame(&shared, &mut flags, &frame, meta(i));
+    }
+    assert!(!shared.video_flags.timeline_reset.load(Relaxed));
+
+    let jumped_pts = (20 + 500) * CHUNK_FRAMES as i64;
+    let frame = audio_frame_with(1, jumped_pts, 0.75);
+    intake.handle_frame(&shared, &mut flags, &frame, meta(20));
+    assert!(
+        shared.video_flags.timeline_reset.load(Relaxed),
+        "the new timeline never reached video"
+    );
+    assert!(shared.conn.pts_max_gap_ms.load(Relaxed) >= consts::LARGE_GAP_MS);
+}
+
 /// One interleaved-float audio frame, as an AAC/Opus decoder would hand it
 /// over (`AV_SAMPLE_FMT_FLT`, `duration` in the 1/rate time base).
 fn audio_frame(pts: i64, value: f32) -> ffmpeg::Frame {
+    audio_frame_with(CHANNELS, pts, value)
+}
+
+/// [`audio_frame`] in `channels` channels.
+fn audio_frame_with(channels: i32, pts: i64, value: f32) -> ffmpeg::Frame {
     let mut frame = ffmpeg::Frame::new().unwrap();
     // SAFETY: setting the audio parameters before av_frame_get_buffer is the
     // documented allocation sequence; the buffer is then written through its
@@ -804,13 +842,13 @@ fn audio_frame(pts: i64, value: f32) -> ffmpeg::Frame {
         (*raw).format = ffmpeg::AVSampleFormat::AV_SAMPLE_FMT_FLT as core::ffi::c_int;
         (*raw).nb_samples = CHUNK_FRAMES;
         (*raw).sample_rate = RATE;
-        ffmpeg::sys::av_channel_layout_default(&raw mut (*raw).ch_layout, CHANNELS);
+        ffmpeg::sys::av_channel_layout_default(&raw mut (*raw).ch_layout, channels);
         assert_eq!(ffmpeg::sys::av_frame_get_buffer(raw, 0), 0);
         (*raw).pts = pts;
         (*raw).duration = CHUNK_FRAMES as i64;
 
         let dst = (*raw).data[0];
-        for i in 0..(CHUNK_FRAMES * CHANNELS) as usize {
+        for i in 0..(CHUNK_FRAMES * channels) as usize {
             let bytes = value.to_le_bytes();
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(i * 4), 4);
         }

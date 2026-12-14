@@ -56,22 +56,36 @@ impl AudioIntake {
         let Some(fmt) = AudioFormat::new(frame.sample_rate(), frame.channels()) else {
             return;
         };
-        ensure_buffer_format(shared, fmt);
-
         let Some((verdict, pts_tb, duration)) = self.evaluate_pts(frame, fmt, meta.tb) else {
             return;
         };
-        if consume_startup_warmup(shared, frame.nb_samples(), fmt.rate() as i32) {
-            return;
-        }
-
-        let inserted_silence = self.dispatch_pts_action(shared, flags, verdict, pts_tb);
         if verdict.action != PtsAction::Pass {
             shared
                 .conn
                 .pts_max_gap_ms
                 .fetch_max(verdict.gap_ms, Relaxed);
         }
+        // A new timeline holds even when the warm-up below discards the frame
+        // that starts it. A new sender often changes the format too, which
+        // re-arms the warm-up, and video and the lip-sync hold would keep
+        // measuring against the old sender's timeline.
+        if verdict.action == PtsAction::Reset {
+            reset_timeline(shared, flags);
+        }
+        ensure_buffer_format(shared, fmt);
+        if consume_startup_warmup(shared, frame.nb_samples(), fmt.rate() as i32) {
+            return;
+        }
+
+        let inserted_silence = match verdict.action {
+            PtsAction::Silence { duration_ms } if duration_ms > 0 => {
+                self.insert_silence(shared, verdict.corrected_pts, duration_ms, pts_tb)
+            }
+            PtsAction::Pass
+            | PtsAction::Interpolate
+            | PtsAction::Silence { .. }
+            | PtsAction::Reset => false,
+        };
 
         let Some((out_samples, in_scratch)) =
             self.prepare_f32_pcm(frame, fmt, (duration, pts_tb), inserted_silence)
@@ -109,37 +123,6 @@ impl AudioIntake {
         state.latest_audio_stream_pts = Some(frame_pts);
         state.decoded_frame_samples = out_samples;
         crate::audio::hold::observe_audio_frame(shared, &mut state, meta.received, frame_pts);
-    }
-
-    fn dispatch_pts_action(
-        &mut self,
-        shared: &Shared,
-        flags: &mut ReceiverFlags,
-        verdict: irl_core::Verdict,
-        pts_tb: Rational,
-    ) -> bool {
-        match verdict.action {
-            PtsAction::Silence { duration_ms } if duration_ms > 0 => {
-                self.insert_silence(shared, verdict.corrected_pts, duration_ms, pts_tb)
-            }
-            PtsAction::Pass | PtsAction::Interpolate | PtsAction::Silence { .. } => false,
-            PtsAction::Reset => {
-                let mut state = shared.audio_state();
-                if let Some(buf) = shared.audio_buf().as_mut() {
-                    buf.flush();
-                }
-                crate::audio::reset_stream_timing_state(shared, &mut state);
-                crate::audio::mark_audio_recovery(
-                    &mut state,
-                    AvUs(ffmpeg::gettime_us() as u64),
-                    consts::AUDIO_RECOVERY_HOLD_US,
-                );
-                drop(state);
-                shared.video_flags.timeline_reset.store(true, Relaxed);
-                flags.clear_audio_errors();
-                false
-            }
-        }
     }
 
     fn prepare_f32_pcm(
@@ -281,6 +264,24 @@ impl AudioIntake {
 }
 
 /// Reconfigure jitter buffer in strict lock order (`audio_state` → `audio_buf` → `hot.target`).
+/// Start a new stream timeline: the old one's audio, playout mapping and
+/// lip-sync measurements go, and video forgets its delay.
+fn reset_timeline(shared: &Shared, flags: &mut ReceiverFlags) {
+    let mut state = shared.audio_state();
+    if let Some(buf) = shared.audio_buf().as_mut() {
+        buf.flush();
+    }
+    crate::audio::reset_stream_timing_state(shared, &mut state);
+    crate::audio::mark_audio_recovery(
+        &mut state,
+        AvUs(ffmpeg::gettime_us() as u64),
+        consts::AUDIO_RECOVERY_HOLD_US,
+    );
+    drop(state);
+    shared.video_flags.timeline_reset.store(true, Relaxed);
+    flags.clear_audio_errors();
+}
+
 fn ensure_buffer_format(shared: &Shared, fmt: AudioFormat) {
     if shared
         .audio_buf()

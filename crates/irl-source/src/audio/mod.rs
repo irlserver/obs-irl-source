@@ -54,7 +54,6 @@ pub fn reset_audio_timing_state(state: &mut AudioState) {
     state.recovery_until = None;
     state.latest_audio_stream_pts = None;
     state.decoded_frame_samples = 0;
-    state.startup_warmup_remaining_ms = 0;
     state.request_pump_reset(PumpReset::Timing);
 }
 
