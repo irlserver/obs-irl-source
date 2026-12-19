@@ -186,6 +186,9 @@ struct Scenario {
     /// Audio frames the sender's muxer packs into one PES packet. None reach
     /// the plugin before the last of them is encoded.
     audio_pes_frames: i64,
+    /// Times the link delivers each audio packet, as an unstable link or a
+    /// relay that sends a packet again does.
+    audio_copies: usize,
     /// Seconds of stream time the sender stamps per second of OBS clock.
     sender_rate: f64,
     /// A stretch of OBS time, from the open, in which libobs renders nothing.
@@ -209,6 +212,7 @@ impl Scenario {
             stalls: Vec::new(),
             relay_backlog: None,
             audio_pes_frames: 1,
+            audio_copies: 1,
             sender_rate: 1.0,
             render_stall: None,
             switch: None,
@@ -219,6 +223,11 @@ impl Scenario {
 
     fn audio_pes_frames(mut self, frames: i64) -> Self {
         self.audio_pes_frames = frames;
+        self
+    }
+
+    fn audio_copies(mut self, copies: usize) -> Self {
+        self.audio_copies = copies;
         self
     }
 
@@ -378,11 +387,13 @@ impl Scenario {
                     continue;
                 };
                 last_at = at.max(last_at);
-                out.push(Arrival {
-                    at_ns: last_at,
-                    capture_ns: START_NS + capture,
-                    media: Media::Audio(n + jump),
-                });
+                for _ in 0..self.audio_copies {
+                    out.push(Arrival {
+                        at_ns: last_at,
+                        capture_ns: START_NS + capture,
+                        media: Media::Audio(n + jump),
+                    });
+                }
             }
         }
 
@@ -1830,6 +1841,30 @@ fn a_relay_catching_up_at_connect_sets_no_delay_and_ends_in_sync() {
     report.assert_nothing_dropped_after(0.0);
     report.assert_latency_settled();
     report.assert_healthy();
+}
+
+/// A link that delivers every audio packet twice (#51). Buffered next to
+/// the original, each copy doubled the audio waiting to play, and Low Latency
+/// Audio cut the surplus over ten times a second: audio that stutters for as
+/// long as the link repeats.
+#[test]
+fn audio_packets_delivered_twice_play_once() {
+    for low_latency in [true, false] {
+        let scenario = Scenario::new(30).audio_copies(2);
+        let report = if low_latency {
+            scenario.low_latency()
+        } else {
+            scenario
+        }
+        .run();
+        let after = report.assert_settled(3.0, 30.0);
+        report.print("audio delivered twice", &after);
+        assert_eq!(report.audible_skipped, 0, "audio was cut");
+        if !low_latency {
+            report.assert_latency_settled();
+        }
+        report.assert_healthy();
+    }
 }
 
 /// Video stops for 1.5 s while audio plays on (#39, #40). Nothing can show in

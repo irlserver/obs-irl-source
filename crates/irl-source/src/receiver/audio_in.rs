@@ -59,11 +59,8 @@ impl AudioIntake {
         let Some((verdict, pts_tb, duration)) = self.evaluate_pts(frame, fmt, meta.tb) else {
             return;
         };
-        if verdict.action != PtsAction::Pass {
-            shared
-                .conn
-                .pts_max_gap_ms
-                .fetch_max(verdict.gap_ms, Relaxed);
+        if !count_verdict(shared, verdict) {
+            return;
         }
         // A new timeline holds even when the warm-up below discards the frame
         // that starts it. A new sender often changes the format too, which
@@ -84,7 +81,8 @@ impl AudioIntake {
             PtsAction::Pass
             | PtsAction::Interpolate
             | PtsAction::Silence { .. }
-            | PtsAction::Reset => false,
+            | PtsAction::Reset
+            | PtsAction::Repeat => false,
         };
 
         let Some((out_samples, in_scratch)) =
@@ -264,6 +262,23 @@ impl AudioIntake {
 }
 
 /// Reconfigure jitter buffer in strict lock order (`audio_state` → `audio_buf` → `hot.target`).
+/// Record `verdict` in the connection's stats. Returns `false` for a frame
+/// that repeats audio already taken, which goes no further.
+fn count_verdict(shared: &Shared, verdict: irl_core::Verdict) -> bool {
+    let conn = &shared.conn;
+    match verdict.action {
+        PtsAction::Repeat => {
+            conn.audio_repeats.fetch_add(1, Relaxed);
+            return false;
+        }
+        PtsAction::Pass => {}
+        PtsAction::Interpolate | PtsAction::Silence { .. } | PtsAction::Reset => {
+            conn.pts_max_gap_ms.fetch_max(verdict.gap_ms, Relaxed);
+        }
+    }
+    true
+}
+
 /// Start a new stream timeline: the old one's audio, playout mapping and
 /// lip-sync measurements go, and video forgets its delay.
 fn reset_timeline(shared: &Shared, flags: &mut ReceiverFlags) {

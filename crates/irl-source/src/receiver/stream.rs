@@ -426,6 +426,7 @@ impl Receiver {
         conn.audio_underruns.store(0, Relaxed);
         conn.audible_skipped_chunks.store(0, Relaxed);
         conn.pts_max_gap_ms.store(0, Relaxed);
+        conn.audio_repeats.store(0, Relaxed);
         conn.total_audio_frames.store(0, Relaxed);
     }
 
@@ -470,7 +471,7 @@ fn log_stats_line(shared: &Shared, buf_ms: i32) {
 
     irl_info!(
         "Stats: video={} audio={} buf={buf_ms}ms peak={}ms target={}ms speed={:.3} ll={ll}{ctrl} \
-         max_gap={}ms underruns={} restarts={} av_drift={av_drift_ms}ms av_skew={av_skew_ms}ms \
+         max_gap={}ms repeats={} underruns={} restarts={} av_drift={av_drift_ms}ms av_skew={av_skew_ms}ms \
          hold={}ms vdelay={}ms vfps={vfps:.1} vq_drops={} \
          pktq={}/{}({}KB,{}ms) paced={}/{}({}MB) eagain={}/{} pktdrop={}/{} res={}x{}",
         conn.total_video_frames.load(Relaxed),
@@ -479,6 +480,7 @@ fn log_stats_line(shared: &Shared, buf_ms: i32) {
         shared.hot.watermarks().target_ms,
         f64::from(conn.current_speed()),
         conn.pts_max_gap_ms.load(Relaxed),
+        conn.audio_repeats.load(Relaxed),
         conn.audio_underruns.load(Relaxed),
         conn.audio_output_restarts.load(Relaxed),
         conn.audio_hold_ms.load(Relaxed),

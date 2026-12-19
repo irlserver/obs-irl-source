@@ -16,6 +16,10 @@ pub enum PtsAction {
     },
     /// Large gap: full timeline reset.
     Reset,
+    /// The frame starts half a frame or more inside audio already taken:
+    /// a packet the sender or the link delivered again. Drop it, or the
+    /// buffer holds the same audio twice.
+    Repeat,
 }
 
 /// Result of one evaluation.
@@ -110,7 +114,13 @@ impl PtsRepair {
         }
 
         if gap < 0 {
-            return if gap_ms < self.small_gap_ms {
+            return if gap_ms < self.small_gap_ms && -gap * 2 >= prev.last_duration {
+                Verdict {
+                    action: PtsAction::Repeat,
+                    corrected_pts: pts,
+                    gap_ms,
+                }
+            } else if gap_ms < self.small_gap_ms {
                 // Small backward wobble: pass through without shifting leading-edge baseline.
                 Verdict {
                     action: PtsAction::Pass,
@@ -247,7 +257,7 @@ mod tests {
         assert_eq!(v.corrected_pts, DUR);
 
         // Small backward wobble -> Pass without moving baseline.
-        let v = r.evaluate(DUR, DUR);
+        let v = r.evaluate(2 * DUR - 48 * 5, DUR);
         assert_eq!(v.action, PtsAction::Pass);
 
         // Medium gap (200 ms) -> Silence.
@@ -260,6 +270,22 @@ mod tests {
             PtsAction::Reset
         );
         assert_eq!(r.evaluate(0, DUR).action, PtsAction::Reset);
+    }
+
+    /// An unstable link that delivers audio packets again (#51): each copy
+    /// would be buffered next to the original, and Low Latency Audio cut the
+    /// surplus many times a second.
+    #[test]
+    fn a_frame_delivered_again_is_a_repeat() {
+        let mut r = repair();
+        for i in 0..10i64 {
+            assert_eq!(r.evaluate(i * DUR, DUR).action, PtsAction::Pass);
+            assert_eq!(r.evaluate(i * DUR, DUR).action, PtsAction::Repeat);
+            assert_eq!(r.evaluate(i * DUR, DUR).action, PtsAction::Repeat);
+        }
+        assert_eq!(r.evaluate(9 * DUR + DUR / 2, DUR).action, PtsAction::Repeat);
+        assert_eq!(r.evaluate(10 * DUR - DUR / 4, DUR).action, PtsAction::Pass);
+        assert_eq!(r.evaluate(10 * DUR, DUR).action, PtsAction::Pass);
     }
 
     #[test]

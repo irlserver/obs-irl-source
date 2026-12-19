@@ -103,6 +103,8 @@ The thresholds are fixed constants (`IRL_SMALL_GAP_MS` 70ms, `IRL_LARGE_GAP_MS` 
 
 `pts_max_gap_ms` (`max_gap=` in the stats line) is the largest gap repaired on the current connection, which says which tier the worst discontinuity fell into.
 
+A frame that starts half a frame or more before the end of the audio already taken, but less than 70ms back, repeats audio the plugin has: an unstable link or a relay delivered the packet again. It is dropped, because buffered next to the original it would play the same audio twice, and Low Latency Audio would cut the surplus several times a second (#51). `repeats=` in the stats line counts these drops on the current connection. A smaller step back is timestamp wobble and plays as is.
+
 ### 4. Fade in/out (eliminates clicks on disconnect)
 
 When the stream drops, the last audio chunk in the buffer gets a 50ms linear fade-out (gain ramp from 1.0 to 0.0). When the stream reconnects and audio resumes, the first chunk gets a matching fade-in. This prevents the sharp transient that sounds like a loud click/pop.

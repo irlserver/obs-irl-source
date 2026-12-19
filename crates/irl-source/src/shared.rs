@@ -216,6 +216,8 @@ pub struct ConnStats {
     pub total_audio_frames: AtomicU64,
     pub total_video_frames: AtomicU64,
     pub pts_max_gap_ms: AtomicI32,
+    /// Audio frames dropped as repeats of audio already taken.
+    pub audio_repeats: AtomicU64,
     pub audio_underruns: AtomicU64,
     pub audio_output_restarts: AtomicU64,
     pub audible_skipped_chunks: AtomicU64,
