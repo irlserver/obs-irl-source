@@ -22,15 +22,19 @@ pub fn audio_thread(shared: Arc<Shared>) {
             continue;
         }
 
-        let mut pumped = false;
+        let mut exhausted = false;
         for _ in 0..consts::AUDIO_PUMP_BURST {
-            if !pump.shared().flags.thread_active.load(Relaxed) || !pump.pump_once() {
+            if !pump.shared().flags.thread_active.load(Relaxed) {
+                exhausted = false;
                 break;
             }
-            pumped = true;
+            if !pump.pump_once() {
+                exhausted = true;
+                break;
+            }
         }
 
-        if !pumped {
+        if exhausted {
             obs::time::sleep_ms(pump.idle_sleep_ms());
         }
     }

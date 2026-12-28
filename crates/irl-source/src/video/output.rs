@@ -158,8 +158,13 @@ impl VideoThread {
 
     /// Current stream-PTS → OBS-clock offset (held briefly across transient clears).
     pub fn playout_offset(&mut self) -> Option<i64> {
+        let mapping = self.shared.audio_state().playout_mapping();
+        self.playout_offset_from(mapping)
+    }
+
+    pub(crate) fn playout_offset_from(&mut self, mapping: irl_core::PlayoutMapping) -> Option<i64> {
         let now = self.now_ns();
-        if let Some(offset_ns) = self.shared.audio_state().playout_mapping().offset_ns() {
+        if let Some(offset_ns) = mapping.offset_ns() {
             self.playout_offset = Some(CachedOffset { offset_ns, at: now });
             return Some(offset_ns);
         }

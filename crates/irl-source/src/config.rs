@@ -7,8 +7,7 @@ use irl_core::{HwDecode, HwDecodeParse, Watermarks, consts};
 use obs::Data;
 
 use crate::shared::{
-    AdaptiveSpeed, AudioState, BufferTarget, DisconnectAction, HotValues, KeyframeGate, Shared,
-    StreamConfig,
+    AdaptiveSpeed, AudioState, DisconnectAction, HotValues, KeyframeGate, Shared, StreamConfig,
 };
 
 /// NVDEC is offered and compiled in on Windows and Linux only.
@@ -104,7 +103,7 @@ impl Config {
 }
 
 /// Resize the jitter buffer and publish `(user_ms, effective)` in lock order
-/// (`audio_state` held by caller → `audio_buf` → `hot.target`).
+/// (`audio_state` held by caller → `audio_buf`).
 pub(crate) fn publish_watermarks(
     shared: &Shared,
     _audio_state: &AudioState,
@@ -114,5 +113,5 @@ pub(crate) fn publish_watermarks(
     if let Some(buf) = shared.audio_buf().as_mut() {
         buf.resize(effective.target_ms, effective.max_ms);
     }
-    *shared.hot.target.lock() = BufferTarget { user_ms, effective };
+    shared.hot.set_target(user_ms, effective);
 }

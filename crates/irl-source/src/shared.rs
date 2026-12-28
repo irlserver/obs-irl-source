@@ -1,6 +1,6 @@
 //! Per-run shared state between the OBS thread and the three worker threads.
 //!
-//! Lock order: `obs_state` → `audio_state` → `audio_buf` → `hot.target`.
+//! Lock order: `obs_state` → `audio_state` → `audio_buf`.
 //! `video.q` is never held together with any of them.
 
 use std::collections::VecDeque;
@@ -95,12 +95,12 @@ pub struct HotValues {
     pub watermarks: Watermarks,
 }
 
-/// User-configured Target Buffer paired with the effective published watermarks
-/// (which include any folded audio hold in buffered mode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferTarget {
-    pub user_ms: i32,
-    pub effective: Watermarks,
+const fn pack_target(user_ms: i32, effective_target_ms: i32) -> u64 {
+    ((user_ms as u32 as u64) << 32) | (effective_target_ms as u32 as u64)
+}
+
+const fn unpack_target(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
 }
 
 /// Live-swappable settings (`Config::apply_hot`).
@@ -110,7 +110,8 @@ pub struct HotConfig {
     pub catchup_percent: AtomicI32,
     pub wait_for_keyframe: AtomicBool,
     pub clear_on_disconnect: AtomicBool,
-    pub target: Mutex<BufferTarget>,
+    /// Packed `(user_ms: i32, effective_target_ms: i32)`, written under `audio_state`.
+    target: AtomicU64,
 }
 
 impl HotConfig {
@@ -125,14 +126,19 @@ impl HotConfig {
             .store(hot.clear_on_disconnect.clears(), Relaxed);
     }
 
+    pub fn set_target(&self, user_ms: i32, effective: Watermarks) {
+        self.target
+            .store(pack_target(user_ms, effective.target_ms), Relaxed);
+    }
+
     #[must_use]
     pub fn watermarks(&self) -> Watermarks {
-        self.target.lock().effective
+        Watermarks::derive(unpack_target(self.target.load(Relaxed)).1)
     }
 
     #[must_use]
     pub fn user_target_ms(&self) -> i32 {
-        self.target.lock().user_ms
+        unpack_target(self.target.load(Relaxed)).0
     }
 
     #[must_use]
@@ -182,6 +188,7 @@ pub struct AudioState {
     pub mapping: PlayoutMapping,
     pub startup_warmup_remaining_ms: i32,
     pub decoded_frame_samples: i32,
+    pub sample_rate: u32,
     pub latest_audio_stream_pts: Option<PtsNs>,
     pub recovery_until: Option<AvUs>,
     pub speed_trim: SpeedTrim,
@@ -279,6 +286,12 @@ pub struct TimedPacket {
 pub enum VideoMsg {
     Decoder(Box<VideoDecoder>),
     Packet(TimedPacket),
+}
+
+/// Next unit of work popped from [`VideoChannel::take_work`].
+pub enum VideoWork {
+    End(ConnectionEnd),
+    Msg(VideoMsg),
 }
 
 pub struct VideoDecoder {
@@ -390,6 +403,28 @@ impl VideoChannel {
         self.q.lock().end_pending.take()
     }
 
+    /// Take a pending connection end, or pop the next decode message under one lock.
+    #[must_use]
+    pub fn take_work(&self, has_room: bool) -> Option<VideoWork> {
+        let mut q = self.q.lock();
+        if let Some(end) = q.end_pending.take() {
+            return Some(VideoWork::End(end));
+        }
+        let take = match q.msgs.front()? {
+            VideoMsg::Decoder(_) => true,
+            VideoMsg::Packet(_) => has_room,
+        };
+        if !take {
+            return None;
+        }
+        let msg = q.msgs.pop_front()?;
+        if let VideoMsg::Packet(p) = &msg {
+            q.bytes -= p.bytes;
+            q.packets -= 1;
+        }
+        Some(VideoWork::Msg(msg))
+    }
+
     /// Pop a decoder handover unconditionally, or a packet when `has_room`.
     #[must_use]
     pub fn pop_for_decode(&self, has_room: bool) -> Option<VideoMsg> {
@@ -494,10 +529,10 @@ impl Shared {
                 catchup_percent: AtomicI32::new(hot.catchup_percent),
                 wait_for_keyframe: AtomicBool::new(hot.wait_for_keyframe.is_wait()),
                 clear_on_disconnect: AtomicBool::new(hot.clear_on_disconnect.clears()),
-                target: Mutex::new(BufferTarget {
-                    user_ms: hot.watermarks.target_ms,
-                    effective: hot.watermarks,
-                }),
+                target: AtomicU64::new(pack_target(
+                    hot.watermarks.target_ms,
+                    hot.watermarks.target_ms,
+                )),
             },
             flags: RunFlags {
                 thread_active,

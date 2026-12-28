@@ -240,8 +240,17 @@ impl Receiver {
             .min(consts::BLEED_PACE_FILL_MS)
             .max(buffer_max_ms + 100);
 
+        if self.audio_in.last_fill_ms() <= pace_ms {
+            return true;
+        }
+
         let mut paced = false;
-        while self.shared.is_active() && self.audio_fill_ms() > pace_ms {
+        while self.shared.is_active() {
+            let fill = self.audio_fill_ms();
+            self.audio_in.set_last_fill_ms(fill);
+            if fill <= pace_ms {
+                break;
+            }
             paced = true;
             obs::time::sleep_ms(5);
         }

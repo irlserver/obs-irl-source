@@ -61,6 +61,37 @@ struct CycleCtx {
     now: ObsNs,
 }
 
+#[derive(Clone, Copy)]
+enum EmitScratch {
+    Pump,
+    Speed,
+}
+
+#[derive(Clone, Copy)]
+enum EmitKind {
+    Real {
+        scratch: EmitScratch,
+        wake_video: bool,
+    },
+    Concealment,
+}
+
+/// PCM chunk prepared under `audio_state`, emitted after releasing the lock.
+#[derive(Clone, Copy)]
+struct EmitReady {
+    kind: EmitKind,
+    frames: u32,
+    channels: usize,
+    rate: u32,
+    timestamp: ObsNs,
+}
+
+enum PumpOutcome {
+    Idle,
+    Trimmed,
+    Emit(EmitReady),
+}
+
 struct BufferSnapshot {
     fmt: AudioFormat,
     target_ms: i32,
@@ -116,14 +147,48 @@ impl AudioPump {
         self.idle_sleep_ms
     }
 
-    /// One pump iteration under `audio_state`. Returns whether audio/concealment was emitted.
+    /// One pump iteration. Drops `audio_state` before libobs FFI and video wakeups.
     pub fn pump_once(&mut self) -> bool {
         let shared = Arc::clone(&self.shared);
-        let mut state = shared.audio_state();
-        if shared.flags.reconnecting.load(Relaxed) {
-            return false;
+        let outcome = {
+            let mut state = shared.audio_state();
+            if shared.flags.reconnecting.load(Relaxed) {
+                return false;
+            }
+            self.pump_locked(&shared, &mut state)
+        };
+        match outcome {
+            PumpOutcome::Idle => false,
+            PumpOutcome::Trimmed => true,
+            PumpOutcome::Emit(ready) => {
+                let samples = ready.frames as usize * ready.channels;
+                let (buf, remember_last, wake_video) = match ready.kind {
+                    EmitKind::Real {
+                        scratch: EmitScratch::Speed,
+                        wake_video,
+                    } => (&self.speed_scratch[..samples], true, wake_video),
+                    EmitKind::Real {
+                        scratch: EmitScratch::Pump,
+                        wake_video,
+                    } => (&self.pump_scratch[..samples], true, wake_video),
+                    EmitKind::Concealment => (&self.pump_scratch[..samples], false, false),
+                };
+                self.sink.output_audio(&obs::AudioFrame::interleaved_f32(
+                    buf,
+                    ready.frames,
+                    obs::SpeakerLayout::from_channels(ready.channels as u32),
+                    ready.rate,
+                    ready.timestamp.as_ns(),
+                ));
+                if remember_last {
+                    self.out_last.remember(buf, ready.channels);
+                }
+                if wake_video {
+                    shared.video.wake_all();
+                }
+                true
+            }
         }
-        self.pump_locked(&shared, &mut state)
     }
 
     fn apply_pending_reset(&mut self, state: &mut AudioState) {
@@ -145,7 +210,7 @@ impl AudioPump {
         }
     }
 
-    fn pump_locked(&mut self, shared: &Shared, state: &mut AudioState) -> bool {
+    fn pump_locked(&mut self, shared: &Shared, state: &mut AudioState) -> PumpOutcome {
         self.idle_sleep_ms = consts::AUDIO_PUMP_SLEEP_MS;
         self.apply_pending_reset(state);
         let Some(BufferSnapshot {
@@ -154,7 +219,7 @@ impl AudioPump {
             peek,
         }) = snapshot_buffer(shared)
         else {
-            return false;
+            return PumpOutcome::Idle;
         };
 
         let rate = fmt.rate();
@@ -188,10 +253,10 @@ impl AudioPump {
         if let Some(s) = peek
             && maybe_trim_hidden_backlog(shared, state, s, ctx)
         {
-            return true;
+            return PumpOutcome::Trimmed;
         }
         if !self.check_clock_and_prime(shared, state, peek, ctx) {
-            return false;
+            return PumpOutcome::Idle;
         }
         let Some(peek) = peek else {
             return self.handle_empty_buffer(shared, state, ctx);
@@ -270,9 +335,9 @@ impl AudioPump {
         shared: &Shared,
         state: &mut AudioState,
         ctx: CycleCtx,
-    ) -> bool {
+    ) -> PumpOutcome {
         if ctx.low_latency {
-            return false;
+            return PumpOutcome::Idle;
         }
         let now_us = (self.now_us)();
         if !super::audio_recovery_active(state, now_us) {
@@ -290,7 +355,7 @@ impl AudioPump {
         state: &mut AudioState,
         (fill_ms, buffered_frames): (i32, i64),
         ctx: CycleCtx,
-    ) -> bool {
+    ) -> PumpOutcome {
         let channels = ctx.fmt.channels();
         let rate = ctx.fmt.rate();
         let read_frames = self.choose_read_frames(buffered_frames, ctx);
@@ -301,7 +366,7 @@ impl AudioPump {
             buf.read_pts(&mut self.pump_scratch[..read_samples])
         });
         if got == 0 {
-            return false;
+            return PumpOutcome::Idle;
         }
 
         let in_frames = (got / channels) as i32;
@@ -320,30 +385,21 @@ impl AudioPump {
             None
         };
 
-        let (frames_out, used_speed) = match speed_frames {
-            Some(n) => (n as u32, true),
-            None => (in_frames as u32, false),
+        let (frames_out, scratch) = match speed_frames {
+            Some(n) => (n as u32, EmitScratch::Speed),
+            None => (in_frames as u32, EmitScratch::Pump),
         };
         let emit_samples = frames_out as usize * channels;
-        let emit_buf = if used_speed {
-            &mut self.speed_scratch[..emit_samples]
-        } else {
-            &mut self.pump_scratch[..emit_samples]
+        let emit_buf = match scratch {
+            EmitScratch::Speed => &mut self.speed_scratch[..emit_samples],
+            EmitScratch::Pump => &mut self.pump_scratch[..emit_samples],
         };
 
         apply_fade(&mut self.fade, emit_buf, channels, rate);
 
         let Some(timestamp) = state.clock.claim(frames_out, rate) else {
-            return false;
+            return PumpOutcome::Idle;
         };
-        self.sink.output_audio(&obs::AudioFrame::interleaved_f32(
-            emit_buf,
-            frames_out,
-            obs::SpeakerLayout::from_channels(channels as u32),
-            rate,
-            timestamp.as_ns(),
-        ));
-        self.out_last.remember(emit_buf, channels);
 
         let first_mapping = !state.mapping.has_output();
         finalize_audio_output(
@@ -353,15 +409,21 @@ impl AudioPump {
             frames_out,
             (rate, chunk_pts.add_ns(stream_duration_ns as i64)),
         );
-        if used_speed {
+        if matches!(scratch, EmitScratch::Speed) {
             state
                 .mapping
                 .note_trimmed_chunk(stream_duration_ns, state.speed_trim.value());
         }
-        if first_mapping {
-            shared.video.wake_all();
-        }
-        true
+        PumpOutcome::Emit(EmitReady {
+            kind: EmitKind::Real {
+                scratch,
+                wake_video: first_mapping,
+            },
+            frames: frames_out,
+            channels,
+            rate,
+            timestamp,
+        })
     }
 
     fn update_speed(
@@ -425,7 +487,7 @@ Video stays in sync with it; check the sender's frame rate and clock",
         shared: &Shared,
         state: &mut AudioState,
         ctx: CycleCtx,
-    ) -> bool {
+    ) -> PumpOutcome {
         let frames = ctx.base_samples as u32;
         let channels = ctx.fmt.channels();
         let rate = ctx.fmt.rate();
@@ -437,18 +499,17 @@ Video stays in sync with it; check the sender's frame rate and clock",
         self.out_last.forget();
 
         let Some(timestamp) = state.clock.claim(frames, rate) else {
-            return false;
+            return PumpOutcome::Idle;
         };
-        self.sink.output_audio(&obs::AudioFrame::interleaved_f32(
-            &self.pump_scratch[..samples],
-            frames,
-            obs::SpeakerLayout::from_channels(channels as u32),
-            rate,
-            timestamp.as_ns(),
-        ));
         let pts_end = state.mapping.pts_end();
         finalize_audio_output(shared, state, timestamp, frames, (rate, pts_end));
-        true
+        PumpOutcome::Emit(EmitReady {
+            kind: EmitKind::Concealment,
+            frames,
+            channels,
+            rate,
+            timestamp,
+        })
     }
 
     /// Drop what the pump carries over from the audio before a reset. The

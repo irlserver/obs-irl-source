@@ -2,7 +2,7 @@
 //! media controls, and the stats proc.
 
 use std::ffi::{CStr, CString};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
@@ -49,7 +49,6 @@ enum AfterStop {
 
 struct ObsState {
     config: Config,
-    fit_pending: bool,
     run: SourceRun,
     stopping: Option<JoinHandle<()>>,
     stop_done: Option<mpsc::Receiver<()>>,
@@ -60,6 +59,7 @@ pub struct IrlSource {
     source: SourceHandle,
     lifetime: Arc<LifetimeStats>,
     proc_cb: Option<ProcCallback>,
+    fit_pending: AtomicBool,
     obs_state: Arc<Mutex<ObsState>>,
 }
 
@@ -119,10 +119,9 @@ impl Source for IrlSource {
         apply_async_audio_mode(source, &config);
 
         let lifetime = Arc::new(LifetimeStats::default());
-        let fit_pending = config.url().is_none();
+        let fit_pending = AtomicBool::new(config.url().is_none());
         let obs_state = Arc::new(Mutex::new(ObsState {
             config,
-            fit_pending,
             run: SourceRun::Idle,
             stopping: None,
             stop_done: None,
@@ -155,6 +154,7 @@ impl Source for IrlSource {
             source,
             lifetime,
             proc_cb,
+            fit_pending,
             obs_state,
         }))
     }
@@ -189,14 +189,13 @@ impl Source for IrlSource {
     }
 
     fn video_tick(&self, _seconds: f32) {
+        if !self.fit_pending.load(Relaxed) || self.source.width() == 0 || self.source.height() == 0
         {
-            let mut state = self.obs_state.lock();
-            if !state.fit_pending || self.source.width() == 0 || self.source.height() == 0 {
-                return;
-            }
-            state.fit_pending = false;
+            return;
         }
-        fit_to_canvas(self.source);
+        if self.fit_pending.swap(false, Relaxed) {
+            fit_to_canvas(self.source);
+        }
     }
 
     fn activate(&self) {
@@ -482,11 +481,14 @@ fn snapshot(state: &ObsState) -> StatsSnapshot {
     let shared = &running.shared;
     let conn = &shared.conn;
 
-    let audio = shared.audio_state();
-    snap.buffer_fill_ms = shared
-        .audio_buf()
-        .as_ref()
-        .map_or(0, |buf| i64::from(buf.fill_ms()));
+    {
+        let audio = shared.audio_state();
+        snap.buffer_fill_ms = shared
+            .audio_buf()
+            .as_ref()
+            .map_or(0, |buf| i64::from(buf.fill_ms()));
+        snap.av_skew_ms = av_skew_ms(shared, &audio);
+    }
     snap.current_speed = f64::from(conn.current_speed());
     snap.reconnecting = shared.flags.reconnecting.load(Relaxed);
     snap.total_audio_frames = conn.total_audio_frames.load(Relaxed) as i64;
@@ -495,7 +497,6 @@ fn snapshot(state: &ObsState) -> StatsSnapshot {
     snap.audio_underruns = conn.audio_underruns.load(Relaxed) as i64;
     snap.audio_output_restarts = conn.audio_output_restarts.load(Relaxed) as i64;
     snap.video_delay_ms = (conn.video_delay_ns.load(Relaxed) / 1_000_000) as i64;
-    snap.av_skew_ms = av_skew_ms(shared, &audio);
     snap.audio_hold_ms = i64::from(conn.audio_hold_ms.load(Relaxed));
     snap
 }

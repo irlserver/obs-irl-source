@@ -19,12 +19,28 @@ pub struct AudioFrameMeta {
 }
 
 /// Receiver-thread audio intake: resampler, `f32` scratch, PTS repair, and last sample.
-#[derive(Default)]
 pub struct AudioIntake {
     swr: Option<AudioResampler>,
     scratch: Vec<f32>,
     pts: Option<PtsRepair>,
     last_sample: LastSample,
+    last_buf_format: Option<AudioFormat>,
+    last_fill_ms: i32,
+    warmup_active: bool,
+}
+
+impl Default for AudioIntake {
+    fn default() -> Self {
+        Self {
+            swr: None,
+            scratch: Vec::new(),
+            pts: None,
+            last_sample: LastSample::default(),
+            last_buf_format: None,
+            last_fill_ms: 0,
+            warmup_active: true,
+        }
+    }
 }
 
 impl AudioIntake {
@@ -34,6 +50,18 @@ impl AudioIntake {
             pts.reset();
         }
         self.last_sample = LastSample::default();
+        self.last_buf_format = None;
+        self.last_fill_ms = 0;
+        self.warmup_active = true;
+    }
+
+    #[must_use]
+    pub fn last_fill_ms(&self) -> i32 {
+        self.last_fill_ms
+    }
+
+    pub fn set_last_fill_ms(&mut self, fill_ms: i32) {
+        self.last_fill_ms = fill_ms;
     }
 
     pub fn init_pts_repair(&mut self, tb: Rational) {
@@ -68,15 +96,16 @@ impl AudioIntake {
         // measuring against the old sender's timeline.
         if verdict.action == PtsAction::Reset {
             reset_timeline(shared, flags);
+            self.last_fill_ms = 0;
         }
-        ensure_buffer_format(shared, fmt);
-        if consume_startup_warmup(shared, frame.nb_samples(), fmt.rate() as i32) {
+        self.ensure_buffer_format(shared, fmt);
+        if self.consume_startup_warmup(shared, frame.nb_samples(), fmt.rate() as i32) {
             return;
         }
 
         let inserted_silence = match verdict.action {
             PtsAction::Silence { duration_ms } if duration_ms > 0 => {
-                self.insert_silence(shared, verdict.corrected_pts, duration_ms, pts_tb)
+                self.insert_silence(shared, fmt, duration_ms, (verdict.corrected_pts, pts_tb))
             }
             PtsAction::Pass
             | PtsAction::Interpolate
@@ -114,6 +143,7 @@ impl AudioIntake {
         ));
         if let Some(buf) = shared.audio_buf().as_mut() {
             buf.write_pts(pcm, frame_pts);
+            self.last_fill_ms = buf.fill_ms();
         }
         self.last_sample.remember(pcm, fmt.channels());
 
@@ -190,13 +220,10 @@ impl AudioIntake {
     fn insert_silence(
         &mut self,
         shared: &Shared,
-        corrected_pts: i64,
+        fmt: AudioFormat,
         silence_ms: i32,
-        pts_tb: Rational,
+        (corrected_pts, pts_tb): (i64, Rational),
     ) -> bool {
-        let Some(fmt) = shared.audio_buf().as_ref().map(AudioBuffer::format) else {
-            return false;
-        };
         let silence_samples = fmt.ms_to_samples(silence_ms);
         if silence_samples == 0 {
             return false;
@@ -219,6 +246,7 @@ impl AudioIntake {
         );
         shared.audio_buf().as_mut().is_some_and(|buf| {
             buf.write_pts(&self.scratch[..silence_samples], silence_pts);
+            self.last_fill_ms = buf.fill_ms();
             true
         })
     }
@@ -259,9 +287,68 @@ impl AudioIntake {
             .ok()?;
         (out_samples > 0).then_some(out_samples)
     }
+    fn ensure_buffer_format(&mut self, shared: &Shared, fmt: AudioFormat) {
+        if self.last_buf_format == Some(fmt) {
+            return;
+        }
+        if shared
+            .audio_buf()
+            .as_ref()
+            .is_some_and(|b| b.format() == fmt)
+        {
+            self.last_buf_format = Some(fmt);
+            shared.audio_state().sample_rate = fmt.rate();
+            return;
+        }
+        let mut state = shared.audio_state();
+        let max_ms = crate::audio::hold::buffer_max_ms(shared, &state);
+        let mut guard = shared.audio_buf();
+        match guard.as_mut() {
+            Some(buf) => buf.reconfigure(fmt, max_ms),
+            None => {
+                *guard = Some(AudioBuffer::new(
+                    fmt,
+                    shared.hot.watermarks().target_ms,
+                    max_ms,
+                ));
+            }
+        }
+        drop(guard);
+
+        state.clock.stand_down();
+        state.request_pump_reset(PumpReset::ForgetLastSample);
+        state.mapping.clear();
+        state.latest_audio_stream_pts = None;
+        state.sample_rate = fmt.rate();
+        state.startup_warmup_remaining_ms = consts::STARTUP_AUDIO_WARMUP_MS;
+        self.last_buf_format = Some(fmt);
+        self.last_fill_ms = 0;
+        self.warmup_active = true;
+    }
+
+    fn consume_startup_warmup(&mut self, shared: &Shared, samples: i32, sample_rate: i32) -> bool {
+        if !self.warmup_active {
+            return false;
+        }
+        let frame_ms = if samples <= 0 || sample_rate <= 0 {
+            0
+        } else {
+            (i64::from(samples) * 1000 / i64::from(sample_rate)).max(1) as i32
+        };
+        let mut state = shared.audio_state();
+        if state.startup_warmup_remaining_ms > 0 {
+            state.startup_warmup_remaining_ms =
+                (state.startup_warmup_remaining_ms - frame_ms).max(0);
+            if state.startup_warmup_remaining_ms == 0 {
+                self.warmup_active = false;
+            }
+            return true;
+        }
+        self.warmup_active = false;
+        false
+    }
 }
 
-/// Reconfigure jitter buffer in strict lock order (`audio_state` → `audio_buf` → `hot.target`).
 /// Record `verdict` in the connection's stats. Returns `false` for a frame
 /// that repeats audio already taken, which goes no further.
 fn count_verdict(shared: &Shared, verdict: irl_core::Verdict) -> bool {
@@ -295,48 +382,4 @@ fn reset_timeline(shared: &Shared, flags: &mut ReceiverFlags) {
     drop(state);
     shared.video_flags.timeline_reset.store(true, Relaxed);
     flags.clear_audio_errors();
-}
-
-fn ensure_buffer_format(shared: &Shared, fmt: AudioFormat) {
-    if shared
-        .audio_buf()
-        .as_ref()
-        .is_some_and(|b| b.format() == fmt)
-    {
-        return;
-    }
-    let mut state = shared.audio_state();
-    let max_ms = crate::audio::hold::buffer_max_ms(shared, &state);
-    let mut guard = shared.audio_buf();
-    match guard.as_mut() {
-        Some(buf) => buf.reconfigure(fmt, max_ms),
-        None => {
-            *guard = Some(AudioBuffer::new(
-                fmt,
-                shared.hot.watermarks().target_ms,
-                max_ms,
-            ));
-        }
-    }
-    drop(guard);
-
-    state.clock.stand_down();
-    state.request_pump_reset(PumpReset::ForgetLastSample);
-    state.mapping.clear();
-    state.latest_audio_stream_pts = None;
-    state.startup_warmup_remaining_ms = consts::STARTUP_AUDIO_WARMUP_MS;
-}
-
-fn consume_startup_warmup(shared: &Shared, samples: i32, sample_rate: i32) -> bool {
-    let frame_ms = if samples <= 0 || sample_rate <= 0 {
-        0
-    } else {
-        (i64::from(samples) * 1000 / i64::from(sample_rate)).max(1) as i32
-    };
-    let mut state = shared.audio_state();
-    if state.startup_warmup_remaining_ms > 0 {
-        state.startup_warmup_remaining_ms = (state.startup_warmup_remaining_ms - frame_ms).max(0);
-        return true;
-    }
-    false
 }

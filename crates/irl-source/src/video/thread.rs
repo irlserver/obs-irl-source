@@ -11,7 +11,7 @@ use irl_core::{
     WaitStatus, consts,
 };
 
-use crate::shared::{ConnectionEnd, Shared, TimedPacket, VideoDecoder, VideoMsg};
+use crate::shared::{ConnectionEnd, Shared, TimedPacket, VideoDecoder, VideoMsg, VideoWork};
 use crate::video::VideoSink;
 use crate::video::decode;
 use crate::video::intake::{self, DecodeState};
@@ -179,17 +179,22 @@ impl VideoThread {
 
     pub fn run_once(&mut self) -> Duration {
         let now_ns = self.now_ns();
-        if let Some(end) = self.shared.video.take_end() {
-            self.end_connection(end);
-            return Duration::ZERO;
-        }
+        let first_msg = match self.shared.video.take_work(self.pacing.has_room()) {
+            Some(VideoWork::End(end)) => {
+                self.end_connection(end);
+                return Duration::ZERO;
+            }
+            Some(VideoWork::Msg(msg)) => Some(msg),
+            None => None,
+        };
 
         let slack_ns = self.emit_slack_ns();
-        self.decode_intake();
-        self.pacing_reschedule();
+        self.decode_intake(first_msg);
+        let mapping = self.shared.audio_state().playout_mapping();
+        self.pacing_reschedule_with(mapping);
         if self.play_head.is_anchored() {
             self.tend_floor(now_ns);
-        } else if self.awaiting_audio_mapping(now_ns) {
+        } else if self.awaiting_audio_mapping_with(now_ns, mapping) {
             self.publish_counters();
             self.publish_delay();
             return Duration::from_millis(consts::VIDEO_PACING_MAX_WAIT_MS);
@@ -212,16 +217,15 @@ impl VideoThread {
         self.decoder = None;
     }
 
-    fn decode_intake(&mut self) {
-        let shared = self.shared.clone();
-        if shared.video_flags.timeline_reset.swap(false, Relaxed) {
+    fn decode_intake(&mut self, mut next: Option<VideoMsg>) {
+        if self.shared.video_flags.timeline_reset.swap(false, Relaxed) {
             self.state.reset_timeline();
             self.reset_delay();
         }
-        while let Some(msg) = shared.video.pop_for_decode(self.pacing.has_room()) {
+        while let Some(msg) = next {
             match msg {
                 VideoMsg::Decoder(decoder) => self.adopt_decoder(*decoder),
-                VideoMsg::Packet(packet) => self.decode_one_packet(&shared, &packet),
+                VideoMsg::Packet(packet) => self.decode_one_packet(&packet),
             }
             // Once anchored, libobs's queue holds about a tick of frames, and
             // its play head stops for good on a tick that finds it empty. A
@@ -230,10 +234,11 @@ impl VideoThread {
             if self.play_head.is_anchored() {
                 break;
             }
+            next = self.shared.video.pop_for_decode(self.pacing.has_room());
         }
     }
 
-    fn decode_one_packet(&mut self, shared: &Shared, packet: &TimedPacket) {
+    fn decode_one_packet(&mut self, packet: &TimedPacket) {
         let mut produced = std::mem::take(&mut self.decoded);
         if let Some(decoder) = self.decoder.as_mut() {
             let scratch = if let Some(f) = self.scratch.as_mut() {
@@ -246,14 +251,14 @@ impl VideoThread {
             };
             decode::decode_packet(
                 (decoder, scratch),
-                shared,
+                &self.shared,
                 &mut self.state,
                 &packet.packet,
                 &mut produced,
             );
         } else if let Some(frame) = self.decode_stub.as_mut().and_then(|stub| stub(packet)) {
             produced.extend(intake::handle_frame(
-                shared,
+                &self.shared,
                 &mut self.state,
                 &frame,
                 ffmpeg::NS_TIME_BASE,
@@ -330,7 +335,12 @@ impl VideoThread {
     }
 
     fn pacing_reschedule(&mut self) {
-        let offset_ns = self.playout_offset();
+        let mapping = self.shared.audio_state().playout_mapping();
+        self.pacing_reschedule_with(mapping);
+    }
+
+    fn pacing_reschedule_with(&mut self, mapping: irl_core::PlayoutMapping) {
+        let offset_ns = self.playout_offset_from(mapping);
         if offset_ns.is_some() {
             self.offset_ns = offset_ns;
         }
@@ -524,11 +534,15 @@ impl VideoThread {
         Some((self.render_tick_ns)()?.add_ns(self.canvas_tick_ns()))
     }
 
-    fn awaiting_audio_mapping(&mut self, now: ObsNs) -> bool {
+    fn awaiting_audio_mapping_with(
+        &mut self,
+        now: ObsNs,
+        mapping: irl_core::PlayoutMapping,
+    ) -> bool {
         if !self.shared.flags.audio_present.load(Relaxed) {
             return false;
         }
-        let published = self.mapping_published();
+        let published = mapping.is_published();
         let low_latency_hold_ms = if self.shared.cfg.low_latency_audio {
             self.shared.conn.audio_hold_ms.load(Relaxed)
         } else {

@@ -34,10 +34,11 @@ pub fn observe_video_packet(shared: &Shared, received: ObsNs, dts: PtsNs) {
     }
     state.hold.observe(received, reading_ns);
 
-    let covered_ms = covered_ms(shared, &state);
     let change = if !state.clock.is_primed() {
+        let covered_ms = covered_ms(shared, &state);
         state.hold.before_prime(state.hold_skew_ms, covered_ms)
     } else if regulates(shared) {
+        let covered_ms = covered_ms(shared, &state);
         state
             .hold
             .regulate(received, state.hold_skew_ms, covered_ms)
@@ -55,10 +56,11 @@ pub fn observe_audio_frame(shared: &Shared, state: &mut AudioState, received: Ob
         return;
     }
     state.bursts.observe(received, pts);
-    let covered_ms = shared.hot.user_target_ms();
     let change = if !state.clock.is_primed() {
+        let covered_ms = shared.hot.user_target_ms();
         state.bursts.before_prime(state.hold_bursts_ms, covered_ms)
     } else if regulates(shared) {
+        let covered_ms = shared.hot.user_target_ms();
         state
             .bursts
             .regulate(received, state.hold_bursts_ms, covered_ms)
@@ -149,7 +151,11 @@ fn regulates(shared: &Shared) -> bool {
 
 fn covered_ms(shared: &Shared, state: &AudioState) -> i32 {
     let low_latency = shared.cfg.low_latency_audio;
-    let rate = shared.audio_buf().as_ref().map_or(0, |b| b.format().rate());
+    let rate = if state.sample_rate > 0 {
+        state.sample_rate
+    } else {
+        shared.audio_buf().as_ref().map_or(0, |b| b.format().rate())
+    };
     let lead_ms =
         (timing::output_lead_ns(state.decoded_frame_samples, rate, low_latency) / 1_000_000) as i32;
     if low_latency {
