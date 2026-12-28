@@ -49,7 +49,9 @@ pub fn api_version() -> Option<u32> {
 #[derive(Debug, Clone, Copy)]
 pub struct Vendor(*mut c_void);
 
+// SAFETY: obs-websocket vendor handles are thread-safe opaque pointers.
 unsafe impl Send for Vendor {}
+// SAFETY: obs-websocket vendor handles are thread-safe opaque pointers.
 unsafe impl Sync for Vendor {}
 
 /// Register a vendor; returns `None` when obs-websocket is absent.

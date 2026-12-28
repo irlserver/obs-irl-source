@@ -369,17 +369,13 @@ fn count_verdict(shared: &Shared, verdict: irl_core::Verdict) -> bool {
 /// Start a new stream timeline: the old one's audio, playout mapping and
 /// lip-sync measurements go, and video forgets its delay.
 fn reset_timeline(shared: &Shared, flags: &mut ReceiverFlags) {
-    let mut state = shared.audio_state();
-    if let Some(buf) = shared.audio_buf().as_mut() {
-        buf.flush();
-    }
-    crate::audio::reset_stream_timing_state(shared, &mut state);
-    crate::audio::mark_audio_recovery(
-        &mut state,
+    crate::audio::flush_and_recover(
+        shared,
+        crate::audio::ResetScope::Stream,
         AvUs(ffmpeg::gettime_us() as u64),
         consts::AUDIO_RECOVERY_HOLD_US,
+        None,
     );
-    drop(state);
     shared.video_flags.timeline_reset.store(true, Relaxed);
     flags.clear_audio_errors();
 }

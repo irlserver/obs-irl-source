@@ -2,6 +2,10 @@
 
 use crate::config::Watermarks;
 use crate::consts;
+
+/// Margin from the speed ceiling/floor treated as saturated for anti-windup
+/// and stuck-drain detection.
+const SPEED_SATURATION_EPS: f32 = 0.0005;
 use crate::timing::AvUs;
 
 /// Drain ceiling for a Catch-Up Speed setting, clamped to the slider's range.
@@ -86,8 +90,8 @@ impl SpeedTrim {
 
         // Anti-windup on the issued command (`ramp + trim`).
         let command = ramp + self.value;
-        let saturated = (command >= max_speed - 0.0005 && step > 0.0)
-            || (command <= consts::AUDIO_SPEED_MIN + 0.0005 && step < 0.0);
+        let saturated = (command >= max_speed - SPEED_SATURATION_EPS && step > 0.0)
+            || (command <= consts::AUDIO_SPEED_MIN + SPEED_SATURATION_EPS && step < 0.0);
         if saturated {
             return;
         }
@@ -115,26 +119,25 @@ impl SpeedController {
 
     /// Advance one pump cycle and return the smoothed speed.
     pub fn update(&mut self, fill_ms: i32, trim: &mut SpeedTrim, inp: SpeedInputs) -> f32 {
+        if matches!(inp.mode, SpeedMode::Disabled) {
+            self.current = 1.0;
+            trim.reset();
+            return 1.0;
+        }
+        let smooth = self.smooth_level(fill_ms);
         let (target_ms, ramp, max_speed) = match inp.mode {
-            SpeedMode::Disabled => {
-                self.current = 1.0;
-                trim.reset();
-                return 1.0;
-            }
+            SpeedMode::Disabled => unreachable!(),
             SpeedMode::LowLatency { target_ms } => {
-                let smooth = self.smooth_level(fill_ms);
                 let slope = consts::AUDIO_SPEED_DEADBAND_SLOPE;
                 let ramp = Self::deadband_slope(smooth, target_ms).clamp(1.0 - slope, 1.0 + slope);
                 (target_ms, ramp, 1.0 + slope + consts::AUDIO_SPEED_TRIM_MAX)
             }
             SpeedMode::Buffered { wm, max_speed } => {
-                let smooth = self.smooth_level(fill_ms);
                 (wm.target_ms, Self::ramp(smooth, wm, max_speed), max_speed)
             }
         };
 
-        let smooth_fill = self.level.map_or(fill_ms, |l| l.round() as i32);
-        trim.update(smooth_fill - target_ms, ramp, max_speed, &inp);
+        trim.update(smooth - target_ms, ramp, max_speed, &inp);
 
         let target_speed = ramp + trim.value();
         self.current += (target_speed - self.current) * consts::AUDIO_SPEED_SMOOTHING;
@@ -262,7 +265,7 @@ pub struct DrainWatch(Option<StuckState>);
 impl DrainWatch {
     /// Observe one cycle; returns a report at most once per 20 s while stuck.
     pub fn observe(&mut self, s: DrainSample) -> Option<StuckReport> {
-        let at_max = s.speed >= s.max_speed - 0.0005
+        let at_max = s.speed >= s.max_speed - SPEED_SATURATION_EPS
             && s.fill_ms > s.target_ms + consts::AUDIO_SPEED_DEADBAND_MS;
         if !at_max {
             self.0 = None;

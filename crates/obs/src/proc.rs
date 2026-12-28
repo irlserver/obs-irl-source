@@ -86,7 +86,10 @@ unsafe extern "C" fn proc_trampoline(data: *mut c_void, cd: *mut obs_sys::callda
 #[derive(Debug)]
 pub struct ProcCallback(*mut c_void);
 
+// SAFETY: `ProcCallback` owns a `Box<dyn Fn(&mut CallData) + Send + Sync>` and
+// only drops it during source teardown after libobs stops invoking the proc.
 unsafe impl Send for ProcCallback {}
+// SAFETY: the underlying closure is `Sync` and `ProcCallback` exposes no `&self` mutation.
 unsafe impl Sync for ProcCallback {}
 
 impl Drop for ProcCallback {
@@ -138,21 +141,25 @@ impl CallData {
         unsafe { obs_sys::calldata_get_data(&raw const self.0, name.as_ptr(), out, size) }
     }
 
+    fn set_pod<T: Copy>(&mut self, name: &CStr, value: T) {
+        self.set_data(name, (&raw const value).cast(), size_of::<T>());
+    }
+
+    fn get_pod<T: Copy>(&self, name: &CStr, mut value: T) -> Option<T> {
+        self.get_data(name, (&raw mut value).cast(), size_of::<T>())
+            .then_some(value)
+    }
+
     pub fn set_i64(&mut self, name: &CStr, value: i64) {
-        // libobs stores a `long long`, which is 8 bytes on every target OBS builds
-        // for; a getter asking for a different width reads nothing.
-        let v: i64 = value;
-        self.set_data(name, (&raw const v).cast(), size_of::<i64>());
+        self.set_pod(name, value);
     }
 
     pub fn set_f64(&mut self, name: &CStr, value: f64) {
-        let v: f64 = value;
-        self.set_data(name, (&raw const v).cast(), size_of::<f64>());
+        self.set_pod(name, value);
     }
 
     pub fn set_bool(&mut self, name: &CStr, value: bool) {
-        let v: bool = value;
-        self.set_data(name, (&raw const v).cast(), size_of::<bool>());
+        self.set_pod(name, value);
     }
 
     /// `calldata_set_string`: the bytes *plus* the NUL, or a zero-size entry
@@ -163,32 +170,23 @@ impl CallData {
     }
 
     pub(crate) fn set_ptr(&mut self, name: &CStr, value: *mut c_void) {
-        let v: *mut c_void = value;
-        self.set_data(name, (&raw const v).cast(), size_of::<*mut c_void>());
+        self.set_pod(name, value);
     }
 
     pub fn get_i64(&self, name: &CStr) -> Option<i64> {
-        let mut v: i64 = 0;
-        self.get_data(name, (&raw mut v).cast(), size_of::<i64>())
-            .then_some(v)
+        self.get_pod(name, 0i64)
     }
 
     pub fn get_f64(&self, name: &CStr) -> Option<f64> {
-        let mut v: f64 = 0.0;
-        self.get_data(name, (&raw mut v).cast(), size_of::<f64>())
-            .then_some(v)
+        self.get_pod(name, 0.0f64)
     }
 
     pub fn get_bool(&self, name: &CStr) -> Option<bool> {
-        let mut v: bool = false;
-        self.get_data(name, (&raw mut v).cast(), size_of::<bool>())
-            .then_some(v)
+        self.get_pod(name, false)
     }
 
     pub(crate) fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
-        let mut v: *mut c_void = core::ptr::null_mut();
-        self.get_data(name, (&raw mut v).cast(), size_of::<*mut c_void>())
-            .then_some(v)
+        self.get_pod(name, core::ptr::null_mut())
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut obs_sys::calldata_t {

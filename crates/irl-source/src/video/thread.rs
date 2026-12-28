@@ -283,9 +283,7 @@ impl VideoThread {
         self.pacing.clear();
         self.nv12_cached_pts = None;
         self.fallback_anchor = None;
-        self.shared.conn.total_video_frames.store(0, Relaxed);
-        self.shared.conn.request_fallback_reanchor();
-        self.shared.conn.video_playing.store(false, Relaxed);
+        self.shared.conn.reset_video_connection();
         if !end.clear {
             return;
         }

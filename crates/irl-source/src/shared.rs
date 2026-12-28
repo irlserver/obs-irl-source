@@ -27,62 +27,51 @@ pub struct StreamConfig {
     pub low_latency_audio: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdaptiveSpeed {
-    Off,
-    On,
+macro_rules! bool_enum {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident { $off:ident, $on:ident $(,)? }, $pred:ident $(,)?) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $name {
+            $off,
+            $on,
+        }
+
+        impl From<bool> for $name {
+            fn from(value: bool) -> Self {
+                if value { Self::$on } else { Self::$off }
+            }
+        }
+
+        impl $name {
+            #[must_use]
+            pub const fn $pred(self) -> bool {
+                matches!(self, Self::$on)
+            }
+        }
+    };
 }
 
-impl From<bool> for AdaptiveSpeed {
-    fn from(on: bool) -> Self {
-        if on { Self::On } else { Self::Off }
-    }
-}
-
-impl AdaptiveSpeed {
-    #[must_use]
-    pub const fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyframeGate {
-    Off,
-    Wait,
-}
-
-impl From<bool> for KeyframeGate {
-    fn from(wait: bool) -> Self {
-        if wait { Self::Wait } else { Self::Off }
-    }
-}
-
-impl KeyframeGate {
-    #[must_use]
-    pub const fn is_wait(self) -> bool {
-        matches!(self, Self::Wait)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisconnectAction {
-    Keep,
-    Clear,
-}
-
-impl From<bool> for DisconnectAction {
-    fn from(clear: bool) -> Self {
-        if clear { Self::Clear } else { Self::Keep }
-    }
-}
-
-impl DisconnectAction {
-    #[must_use]
-    pub const fn clears(self) -> bool {
-        matches!(self, Self::Clear)
-    }
-}
+bool_enum!(
+    pub enum AdaptiveSpeed {
+        Off,
+        On,
+    },
+    is_on
+);
+bool_enum!(
+    pub enum KeyframeGate {
+        Off,
+        Wait,
+    },
+    is_wait
+);
+bool_enum!(
+    pub enum DisconnectAction {
+        Keep,
+        Clear,
+    },
+    clears
+);
 
 /// Plain snapshot of live-swappable settings.
 #[derive(Debug, Clone, Copy)]
@@ -256,6 +245,25 @@ impl ConnStats {
     /// Force the video-only fallback clock to re-anchor on its next frame.
     pub fn request_fallback_reanchor(&self) {
         self.fallback_reset_gen.fetch_add(1, Relaxed);
+    }
+
+    /// Clear receiver-side per-connection counters on disconnect.
+    pub fn reset_audio_connection(&self) {
+        self.video_corrupt_held.store(0, Relaxed);
+        self.set_current_speed(1.0);
+        self.audio_output_restarts.store(0, Relaxed);
+        self.audio_underruns.store(0, Relaxed);
+        self.audible_skipped_chunks.store(0, Relaxed);
+        self.pts_max_gap_ms.store(0, Relaxed);
+        self.audio_repeats.store(0, Relaxed);
+        self.total_audio_frames.store(0, Relaxed);
+    }
+
+    /// Clear video-thread per-connection counters on disconnect.
+    pub fn reset_video_connection(&self) {
+        self.total_video_frames.store(0, Relaxed);
+        self.request_fallback_reanchor();
+        self.video_playing.store(false, Relaxed);
     }
 }
 

@@ -27,7 +27,7 @@ use crate::source::{IrlSource, enum_irl_sources};
 
 const KEY_PROVIDER: &CStr = c"provider";
 const KEY_PROVIDER_URL: &CStr = c"provider_url";
-const KEY_URL: &CStr = c"url";
+const KEY_URL: &CStr = crate::config::keys::URL;
 const VALUE_CUSTOM: &str = "custom";
 
 const PREFIX_INGEST: &str = "provider_ingest";

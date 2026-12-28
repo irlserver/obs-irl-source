@@ -71,6 +71,36 @@ pub fn reset_stream_timing_state(shared: &Shared, state: &mut AudioState) {
     shared.conn.set_current_speed(1.0);
 }
 
+/// Whether a flush resets only audio timing or the whole stream timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetScope {
+    AudioOnly,
+    Stream,
+}
+
+/// Flush the jitter buffer, reset timing state, arm recovery hold, and
+/// optionally escalate the pump reset in strict `audio_state` → `audio_buf` order.
+pub fn flush_and_recover(
+    shared: &Shared,
+    scope: ResetScope,
+    now_us: AvUs,
+    hold_us: u64,
+    pump_reset: Option<PumpReset>,
+) {
+    let mut state = shared.audio_state();
+    if let Some(buf) = shared.audio_buf().as_mut() {
+        buf.flush();
+    }
+    match scope {
+        ResetScope::AudioOnly => reset_audio_timing_state(&mut state),
+        ResetScope::Stream => reset_stream_timing_state(shared, &mut state),
+    }
+    mark_audio_recovery(&mut state, now_us, hold_us);
+    if let Some(reset) = pump_reset {
+        state.request_pump_reset(reset);
+    }
+}
+
 /// Extend underrun/reset recovery hold to at least `now_us + duration_us`.
 pub fn mark_audio_recovery(state: &mut AudioState, now_us: AvUs, duration_us: u64) {
     let until = now_us.add_us(duration_us);

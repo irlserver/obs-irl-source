@@ -173,17 +173,12 @@ impl fmt::Display for OAuthError {
     }
 }
 
-fn token_request(
-    client: &ureq::Agent,
-    token_endpoint: &str,
-    form: &[(&str, &str)],
-) -> Result<Tokens, OAuthError> {
-    let mut response = client
-        .post(token_endpoint)
-        .header("Accept", "application/json")
-        .send_form(form.iter().copied())
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
-    if response.status().as_u16() != 200 {
+fn parse_oauth_response<T: serde::de::DeserializeOwned>(
+    res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ok_statuses: &[u16],
+) -> Result<T, OAuthError> {
+    let mut response = res.map_err(|e| OAuthError::Http(e.to_string()))?;
+    if !ok_statuses.contains(&response.status().as_u16()) {
         let (error, description) = protocol::read_oauth_error(&mut response);
         return Err(OAuthError::Rejected { error, description });
     }
@@ -191,6 +186,18 @@ fn token_request(
         .body_mut()
         .read_json()
         .map_err(|e| OAuthError::Json(e.to_string()))
+}
+
+fn token_request(
+    client: &ureq::Agent,
+    token_endpoint: &str,
+    form: &[(&str, &str)],
+) -> Result<Tokens, OAuthError> {
+    let res = client
+        .post(token_endpoint)
+        .header("Accept", "application/json")
+        .send_form(form.iter().copied());
+    parse_oauth_response(res, &[200])
 }
 
 pub(crate) fn exchange_code(
@@ -258,7 +265,7 @@ pub(crate) fn register_client(
     redirect_uris: &[String],
     scope: &str,
 ) -> Result<String, OAuthError> {
-    let mut response = protocol::agent()
+    let res = protocol::agent()
         .post(endpoint)
         .header("Accept", "application/json")
         .send_json(Registration {
@@ -268,16 +275,8 @@ pub(crate) fn register_client(
             grant_types: ["authorization_code", "refresh_token"],
             response_types: ["code"],
             scope,
-        })
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
-    if !matches!(response.status().as_u16(), 200 | 201) {
-        let (error, description) = protocol::read_oauth_error(&mut response);
-        return Err(OAuthError::Rejected { error, description });
-    }
-    let reg: Registered = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| OAuthError::Json(e.to_string()))?;
+        });
+    let reg: Registered = parse_oauth_response(res, &[200, 201])?;
     Ok(reg.client_id)
 }
 

@@ -2,12 +2,12 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use ffmpeg::{CodecContext, Frame, Rational};
+use ffmpeg::CodecContext;
 use irl_core::{AvUs, ObsNs, PtsNs, consts};
 
-use crate::audio;
-use crate::decode_util::{BurstAction, send_packet_with_eagain};
-use crate::receiver::audio_in::{AudioFrameMeta, AudioIntake};
+use crate::audio::{self, ResetScope};
+use crate::decode_util::{BurstAction, DecodeCounters, DecodeEvent, send_and_drain};
+use crate::receiver::audio_in::AudioFrameMeta;
 use crate::receiver::{Receiver, ReceiverFlags};
 use crate::shared::{Shared, TimedPacket};
 
@@ -39,55 +39,6 @@ fn audio_error_burst(
     Some(now_us)
 }
 
-fn drain_audio_frames(
-    dec: &mut CodecContext,
-    frame: &mut Frame,
-    shared: &Shared,
-    flags: &mut ReceiverFlags,
-    (audio_in, audio_tb): (&mut AudioIntake, Rational),
-) {
-    loop {
-        match dec.receive_frame(frame) {
-            Err(err) if err.is_eagain() || err.is_eof() => return,
-            Err(_) => {
-                if let Some(now_us) = audio_error_burst(
-                    dec,
-                    flags,
-                    (
-                        " receive",
-                        ", resetting audio state",
-                        ", reset cooldown active",
-                    ),
-                ) {
-                    {
-                        let mut state = shared.audio_state();
-                        if let Some(buf) = shared.audio_buf().as_mut() {
-                            buf.flush();
-                        }
-                        audio::reset_audio_timing_state(&mut state);
-                        audio::mark_audio_recovery(
-                            &mut state,
-                            now_us,
-                            consts::AUDIO_RESET_RECOVERY_HOLD_US,
-                        );
-                    }
-                    audio_in.init_pts_repair(audio_tb);
-                }
-                return;
-            }
-            Ok(()) => {
-                flags.audio_burst.on_ok();
-                let meta = AudioFrameMeta {
-                    tb: audio_tb,
-                    received: ObsNs(obs::time::gettime_ns()),
-                };
-                audio_in.handle_frame(shared, flags, frame, meta);
-                frame.unref();
-            }
-        }
-    }
-}
-
 impl Receiver {
     pub(super) fn handle_audio_packet(&mut self) {
         let Self {
@@ -102,29 +53,56 @@ impl Receiver {
         let Some(audio) = session.as_mut().and_then(|s| s.audio.as_mut()) else {
             return;
         };
-        let dec = &mut audio.dec;
         let audio_tb = audio.tb;
 
-        let result = send_packet_with_eagain(
-            dec,
+        send_and_drain(
+            &mut audio.dec,
+            frame,
             pkt,
-            &shared.lifetime.audio_pkt_eagain,
-            &shared.lifetime.audio_pkt_dropped,
-            |dec| drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb)),
+            DecodeCounters {
+                eagain: &shared.lifetime.audio_pkt_eagain,
+                dropped: &shared.lifetime.audio_pkt_dropped,
+            },
+            |event| match event {
+                DecodeEvent::SendOk => flags.audio_burst.on_ok(),
+                DecodeEvent::SendError(dec) => {
+                    audio_error_burst(
+                        dec,
+                        flags,
+                        ("", ", flushing", ", suppressing repeated flush"),
+                    );
+                }
+                DecodeEvent::RecvError(dec) => {
+                    if let Some(now_us) = audio_error_burst(
+                        dec,
+                        flags,
+                        (
+                            " receive",
+                            ", resetting audio state",
+                            ", reset cooldown active",
+                        ),
+                    ) {
+                        audio::flush_and_recover(
+                            shared,
+                            ResetScope::AudioOnly,
+                            now_us,
+                            consts::AUDIO_RESET_RECOVERY_HOLD_US,
+                            None,
+                        );
+                        audio_in.init_pts_repair(audio_tb);
+                    }
+                }
+                DecodeEvent::Frame(frame) => {
+                    flags.audio_burst.on_ok();
+                    let meta = AudioFrameMeta {
+                        tb: audio_tb,
+                        received: ObsNs(obs::time::gettime_ns()),
+                    };
+                    audio_in.handle_frame(shared, flags, frame, meta);
+                    frame.unref();
+                }
+            },
         );
-
-        match result {
-            Err(err) if !err.is_eagain() && !err.is_eof() => {
-                audio_error_burst(
-                    dec,
-                    flags,
-                    ("", ", flushing", ", suppressing repeated flush"),
-                );
-            }
-            Ok(()) | Err(_) => flags.audio_burst.on_ok(),
-        }
-
-        drain_audio_frames(dec, frame, shared, flags, (audio_in, audio_tb));
     }
 
     pub(super) fn push_video_packet(&mut self) {

@@ -405,29 +405,14 @@ impl Receiver {
             clear: shared.hot.clear_on_disconnect.load(Relaxed),
         });
 
-        {
-            let mut state = shared.audio_state();
-            if let Some(buf) = shared.audio_buf().as_mut() {
-                buf.flush();
-            }
-            audio::reset_stream_timing_state(&shared, &mut state);
-            audio::mark_audio_recovery(
-                &mut state,
-                AvUs(ffmpeg::gettime_us() as u64),
-                consts::AUDIO_RESET_RECOVERY_HOLD_US,
-            );
-            state.request_pump_reset(PumpReset::Connection);
-            shared.conn.video_corrupt_held.store(0, Relaxed);
-        }
-
-        let conn = &shared.conn;
-        conn.set_current_speed(1.0);
-        conn.audio_output_restarts.store(0, Relaxed);
-        conn.audio_underruns.store(0, Relaxed);
-        conn.audible_skipped_chunks.store(0, Relaxed);
-        conn.pts_max_gap_ms.store(0, Relaxed);
-        conn.audio_repeats.store(0, Relaxed);
-        conn.total_audio_frames.store(0, Relaxed);
+        audio::flush_and_recover(
+            &shared,
+            audio::ResetScope::Stream,
+            AvUs(ffmpeg::gettime_us() as u64),
+            consts::AUDIO_RESET_RECOVERY_HOLD_US,
+            Some(PumpReset::Connection),
+        );
+        shared.conn.reset_audio_connection();
     }
 
     pub(super) fn log_receiver_stats(&mut self) {

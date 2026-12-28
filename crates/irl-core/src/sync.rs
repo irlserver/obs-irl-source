@@ -861,13 +861,8 @@ impl AudioHold {
 
     fn sized(reading_ns: i64, current_ms: i32, covered_ms: i32) -> Option<HoldChange> {
         let reading_ms = reading_ns / 1_000_000;
-        let to_ms = hold_ms(
-            reading_ms,
-            covered_ms,
-            consts::AUDIO_HOLD_MARGIN_MS,
-            consts::AUDIO_HOLD_MAX_MS,
-        );
         let wanted = reading_ms + i64::from(consts::AUDIO_HOLD_MARGIN_MS) - i64::from(covered_ms);
+        let to_ms = wanted.clamp(0, i64::from(consts::AUDIO_HOLD_MAX_MS)) as i32;
         (to_ms != current_ms).then_some(HoldChange {
             from_ms: current_ms,
             to_ms,

@@ -279,8 +279,9 @@ pub fn register_source<T: Source>() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceHandle(NonNull<obs_sys::obs_source_t>);
 
-// libobs source functions are thread-safe; the handle carries no state.
+// SAFETY: libobs source functions are thread-safe; the handle carries no mutable state.
 unsafe impl Send for SourceHandle {}
+// SAFETY: libobs source functions are thread-safe; the handle carries no mutable state.
 unsafe impl Sync for SourceHandle {}
 
 impl SourceHandle {

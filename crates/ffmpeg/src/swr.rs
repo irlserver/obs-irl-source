@@ -94,15 +94,39 @@ impl SwrHandle {
         })
     }
 
-    fn check_out_capacity(&self, out: &[f32], max_out_frames: i32) -> Result<()> {
-        let frames = usize::try_from(max_out_frames).map_err(|_| Error::inval())?;
-        let channels = usize::try_from(self.out_channels).map_err(|_| Error::inval())?;
-        let need = frames.saturating_mul(channels);
-        if out.len() < need {
+    fn check_capacity(buf: &[f32], frames: i32, channels: i32) -> Result<()> {
+        let frames = usize::try_from(frames).map_err(|_| Error::inval())?;
+        let channels = usize::try_from(channels).map_err(|_| Error::inval())?;
+        if buf.len() < frames.saturating_mul(channels) {
             Err(Error::inval())
         } else {
             Ok(())
         }
+    }
+
+    /// # Safety
+    /// `in_planes` must point to valid input plane pointers matching the
+    /// configured input format for `in_frames` samples.
+    unsafe fn convert_raw(
+        &mut self,
+        out: &mut [f32],
+        max_out_frames: i32,
+        in_planes: *const *const u8,
+        in_frames: i32,
+    ) -> Result<i32> {
+        Self::check_capacity(out, max_out_frames, self.out_channels)?;
+        let out_ptr = out.as_mut_ptr().cast::<u8>();
+        // SAFETY: `out` capacity was verified above and caller guarantees `in_planes` / `in_frames`.
+        let got = unsafe {
+            ffmpeg_sys_next::swr_convert(
+                self.ptr,
+                &raw const out_ptr,
+                max_out_frames,
+                in_planes,
+                in_frames,
+            )
+        };
+        if got < 0 { Err(Error(got)) } else { Ok(got) }
     }
 }
 
@@ -178,20 +202,15 @@ impl AudioResampler {
         if !self.matches(input) {
             return Err(Error::inval());
         }
-        self.swr.check_out_capacity(out, max_out_frames)?;
-        let out_ptr = out.as_mut_ptr().cast::<u8>();
-        // SAFETY: `out` has room for `max_out_frames * out_channels` f32s
-        // (checked above) and `input` matches the configured input format.
-        let got = unsafe {
-            ffmpeg_sys_next::swr_convert(
-                self.swr.ptr,
-                &raw const out_ptr,
+        // SAFETY: `input` matches the configured input format and owns `extended_data`.
+        unsafe {
+            self.swr.convert_raw(
+                out,
                 max_out_frames,
                 (*input.as_ptr()).extended_data.cast::<*const u8>(),
                 input.nb_samples(),
             )
-        };
-        if got < 0 { Err(Error(got)) } else { Ok(got) }
+        }
     }
 }
 
@@ -262,26 +281,14 @@ impl SpeedResampler {
         input: &[f32],
         in_frames: i32,
     ) -> Result<i32> {
-        self.swr.check_out_capacity(out, max_out_frames)?;
-        let frames = usize::try_from(in_frames).map_err(|_| Error::inval())?;
-        let channels = usize::try_from(self.channels).map_err(|_| Error::inval())?;
-        if input.len() < frames.saturating_mul(channels) {
-            return Err(Error::inval());
-        }
-        let out_ptr = out.as_mut_ptr().cast::<u8>();
+        SwrHandle::check_capacity(input, in_frames, self.channels)?;
         let in_ptr = input.as_ptr().cast::<u8>();
-        // SAFETY: both slices are guaranteed interleaved `f32` (`AV_SAMPLE_FMT_FLT`
-        // by construction) and sized for the passed frame counts.
-        let got = unsafe {
-            ffmpeg_sys_next::swr_convert(
-                self.swr.ptr,
-                &raw const out_ptr,
-                max_out_frames,
-                &raw const in_ptr,
-                in_frames,
-            )
-        };
-        if got < 0 { Err(Error(got)) } else { Ok(got) }
+        // SAFETY: `input` is interleaved `f32` (`AV_SAMPLE_FMT_FLT`) and its length
+        // was checked above for `in_frames * self.channels`.
+        unsafe {
+            self.swr
+                .convert_raw(out, max_out_frames, &raw const in_ptr, in_frames)
+        }
     }
 }
 

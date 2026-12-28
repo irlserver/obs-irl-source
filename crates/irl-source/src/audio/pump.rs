@@ -612,15 +612,12 @@ fn apply_fade(fade: &mut AudioFade, pcm: &mut [f32], channels: usize, rate: u32)
     match *fade {
         AudioFade::None => {}
         AudioFade::LowLatencyCutOut => dsp::apply_fade_out(pcm, channels, rate),
-        AudioFade::StartRampIn => {
-            let rem = dsp::apply_fade_in_ramp(pcm, channels, total, total);
-            *fade = if rem > 0 {
-                AudioFade::RampIn { remaining: rem }
+        AudioFade::StartRampIn | AudioFade::RampIn { .. } => {
+            let remaining = if let AudioFade::RampIn { remaining } = *fade {
+                remaining
             } else {
-                AudioFade::None
+                total
             };
-        }
-        AudioFade::RampIn { remaining } => {
             let rem = dsp::apply_fade_in_ramp(pcm, channels, remaining, total);
             *fade = if rem > 0 {
                 AudioFade::RampIn { remaining: rem }

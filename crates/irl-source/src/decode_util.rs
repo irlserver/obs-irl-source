@@ -63,23 +63,61 @@ impl DecodeBurst {
     }
 }
 
-/// Send `pkt` into `dec`. On `EAGAIN`, invoke `drain` and retry once, updating
-/// the `eagain_counter` and `drop_counter` atomics.
-pub(crate) fn send_packet_with_eagain(
+/// Counters updated during [`send_and_drain`].
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeCounters<'a> {
+    pub eagain: &'a AtomicU64,
+    pub dropped: &'a AtomicU64,
+}
+
+/// Send `pkt` into `dec` (draining once on `EAGAIN`), then drain all available
+/// frames into `scratch`. Dispatches send/receive errors and per-frame handling
+/// through `on_event`.
+pub(crate) fn send_and_drain(
     dec: &mut ffmpeg::CodecContext,
+    scratch: &mut ffmpeg::Frame,
     pkt: &ffmpeg::Packet,
-    eagain_counter: &AtomicU64,
-    drop_counter: &AtomicU64,
-    mut drain: impl FnMut(&mut ffmpeg::CodecContext),
-) -> ffmpeg::Result<()> {
+    counters: DecodeCounters<'_>,
+    mut on_event: impl FnMut(DecodeEvent<'_>),
+) {
     let mut result = dec.send_packet(pkt);
     if result.as_ref().is_err_and(|e| e.is_eagain()) {
-        eagain_counter.fetch_add(1, Relaxed);
-        drain(dec);
+        counters.eagain.fetch_add(1, Relaxed);
+        drain_frames(dec, scratch, &mut on_event);
         result = dec.send_packet(pkt);
         if result.as_ref().is_err_and(|e| e.is_eagain()) {
-            drop_counter.fetch_add(1, Relaxed);
+            counters.dropped.fetch_add(1, Relaxed);
         }
     }
-    result
+
+    match result {
+        Err(err) if !err.is_eagain() && !err.is_eof() => on_event(DecodeEvent::SendError(dec)),
+        Ok(()) | Err(_) => on_event(DecodeEvent::SendOk),
+    }
+    drain_frames(dec, scratch, &mut on_event);
+}
+
+fn drain_frames(
+    dec: &mut ffmpeg::CodecContext,
+    scratch: &mut ffmpeg::Frame,
+    on_event: &mut impl FnMut(DecodeEvent<'_>),
+) {
+    loop {
+        match dec.receive_frame(scratch) {
+            Err(err) if err.is_eagain() || err.is_eof() => return,
+            Err(_) => {
+                on_event(DecodeEvent::RecvError(dec));
+                return;
+            }
+            Ok(()) => on_event(DecodeEvent::Frame(scratch)),
+        }
+    }
+}
+
+/// Event yielded by [`send_and_drain`].
+pub(crate) enum DecodeEvent<'a> {
+    SendOk,
+    SendError(&'a mut ffmpeg::CodecContext),
+    RecvError(&'a mut ffmpeg::CodecContext),
+    Frame(&'a mut ffmpeg::Frame),
 }

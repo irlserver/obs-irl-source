@@ -2,10 +2,10 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use ffmpeg::{AVCodecID, CodecContext, Frame, Rational};
+use ffmpeg::Frame;
 use irl_core::{AvUs, consts};
 
-use crate::decode_util::{BurstAction, send_packet_with_eagain};
+use crate::decode_util::{BurstAction, DecodeCounters, DecodeEvent, send_and_drain};
 use crate::shared::{Shared, VideoDecoder};
 use crate::video::intake::{self, DecodeState, PktGate};
 
@@ -49,33 +49,6 @@ fn gate_open(shared: &Shared, state: &mut DecodeState, is_key: bool) -> bool {
     true
 }
 
-fn drain(
-    (dec, scratch): (&mut CodecContext, &mut Frame),
-    (tb, codec_id): (Rational, AVCodecID),
-    shared: &Shared,
-    state: &mut DecodeState,
-    out: &mut Vec<Frame>,
-) {
-    loop {
-        match dec.receive_frame(scratch) {
-            Err(err) if err.is_eagain() || err.is_eof() => return,
-            Err(_) => {
-                note_decode_error(state, "receive");
-                return;
-            }
-            Ok(()) => {
-                state.burst.on_ok();
-                if let Some(frame) = intake::handle_frame_take(shared, state, scratch, tb, codec_id)
-                {
-                    out.push(frame);
-                } else {
-                    scratch.unref();
-                }
-            }
-        }
-    }
-}
-
 /// Decode one packet, appending any frames that pass intake to `out`.
 pub fn decode_packet(
     (decoder, scratch): (&mut VideoDecoder, &mut Frame),
@@ -87,18 +60,29 @@ pub fn decode_packet(
     if !gate_open(shared, state, packet.is_key()) {
         return;
     }
-    let meta = (decoder.time_base, decoder.codec_id);
-    let result = send_packet_with_eagain(
+    let (tb, codec_id) = (decoder.time_base, decoder.codec_id);
+    send_and_drain(
         &mut decoder.ctx,
+        scratch,
         packet,
-        &shared.lifetime.video_pkt_eagain,
-        &shared.lifetime.video_pkt_dropped,
-        |dec| drain((dec, scratch), meta, shared, state, out),
+        DecodeCounters {
+            eagain: &shared.lifetime.video_pkt_eagain,
+            dropped: &shared.lifetime.video_pkt_dropped,
+        },
+        |event| match event {
+            DecodeEvent::SendOk => state.burst.on_ok(),
+            DecodeEvent::SendError(_) => note_decode_error(state, "send"),
+            DecodeEvent::RecvError(_) => note_decode_error(state, "receive"),
+            DecodeEvent::Frame(frame) => {
+                state.burst.on_ok();
+                if let Some(accepted) =
+                    intake::handle_frame_take(shared, state, frame, tb, codec_id)
+                {
+                    out.push(accepted);
+                } else {
+                    frame.unref();
+                }
+            }
+        },
     );
-
-    match result {
-        Err(err) if !err.is_eagain() && !err.is_eof() => note_decode_error(state, "send"),
-        Ok(()) | Err(_) => state.burst.on_ok(),
-    }
-    drain((&mut decoder.ctx, scratch), meta, shared, state, out);
 }

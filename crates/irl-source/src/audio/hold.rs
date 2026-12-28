@@ -7,7 +7,7 @@ use irl_core::{
     HoldChange, ObsNs, PtsNs, SkewSample, WaitGate, WaitStatus, Watermarks, consts, timing,
 };
 
-use crate::config::publish_watermarks;
+use crate::config::{publish_buffered_target, publish_watermarks};
 use crate::shared::{AudioState, Shared};
 
 #[derive(Debug, Clone, Copy)]
@@ -34,41 +34,49 @@ pub fn observe_video_packet(shared: &Shared, received: ObsNs, dts: PtsNs) {
     }
     state.hold.observe(received, reading_ns);
 
-    let change = if !state.clock.is_primed() {
-        let covered_ms = covered_ms(shared, &state);
-        state.hold.before_prime(state.hold_skew_ms, covered_ms)
-    } else if regulates(shared) {
-        let covered_ms = covered_ms(shared, &state);
-        state
-            .hold
-            .regulate(received, state.hold_skew_ms, covered_ms)
-    } else {
-        None
-    };
+    let change = evaluate_hold(
+        shared,
+        &state,
+        || covered_ms(shared, &state),
+        |cov| state.hold.before_prime(state.hold_skew_ms, cov),
+        |cov| state.hold.regulate(received, state.hold_skew_ms, cov),
+    );
     if let Some(change) = change {
         apply(shared, &mut state, Need::Skew, change);
     }
 }
 
-/// Audio frame arrival (caller holds `audio_state`, not `audio_buf`/`hot.target`).
+/// Audio frame arrival (caller holds `audio_state`, not `audio_buf`).
 pub fn observe_audio_frame(shared: &Shared, state: &mut AudioState, received: ObsNs, pts: PtsNs) {
     if shared.cfg.low_latency_audio {
         return;
     }
     state.bursts.observe(received, pts);
-    let change = if !state.clock.is_primed() {
-        let covered_ms = shared.hot.user_target_ms();
-        state.bursts.before_prime(state.hold_bursts_ms, covered_ms)
-    } else if regulates(shared) {
-        let covered_ms = shared.hot.user_target_ms();
-        state
-            .bursts
-            .regulate(received, state.hold_bursts_ms, covered_ms)
-    } else {
-        None
-    };
+    let change = evaluate_hold(
+        shared,
+        state,
+        || shared.hot.user_target_ms(),
+        |cov| state.bursts.before_prime(state.hold_bursts_ms, cov),
+        |cov| state.bursts.regulate(received, state.hold_bursts_ms, cov),
+    );
     if let Some(change) = change {
         apply(shared, state, Need::Bursts, change);
+    }
+}
+
+fn evaluate_hold(
+    shared: &Shared,
+    state: &AudioState,
+    covered: impl FnOnce() -> i32,
+    before_prime: impl FnOnce(i32) -> Option<HoldChange>,
+    regulate: impl FnOnce(i32) -> Option<HoldChange>,
+) -> Option<HoldChange> {
+    if !state.clock.is_primed() {
+        before_prime(covered())
+    } else if regulates(shared) {
+        regulate(covered())
+    } else {
+        None
     }
 }
 
@@ -183,12 +191,10 @@ fn apply(shared: &Shared, state: &mut AudioState, need: Need, change: HoldChange
     let to_ms = if shared.cfg.low_latency_audio {
         asked_ms
     } else {
-        let next = Watermarks::derive(user_ms + asked_ms);
-        let clamped = next.target_ms - user_ms;
+        let clamped = publish_buffered_target(shared, state, user_ms, asked_ms);
         if clamped == from_ms {
             return;
         }
-        publish_watermarks(shared, state, user_ms, next);
         clamped
     };
 

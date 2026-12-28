@@ -127,11 +127,8 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
-fn id_for(reg: &Registry, base_url: &str) -> Option<String> {
-    reg.by_id
-        .values()
-        .find(|e| e.base_url == base_url)
-        .map(|e| e.doc.id.clone())
+fn entry_for<'a>(reg: &'a Registry, base_url: &str) -> Option<&'a Entry> {
+    reg.by_id.values().find(|e| e.base_url == base_url)
 }
 
 fn persist(stored: &Stored) {
@@ -174,7 +171,7 @@ pub enum ProviderView {
 pub fn provider_for(base_url: &str) -> Option<ProviderView> {
     let base_url = normalize_base_url(base_url)?;
     let reg = registry().lock();
-    let entry = reg.by_id.get(&id_for(&reg, &base_url)?)?;
+    let entry = entry_for(&reg, &base_url)?;
     if let Some(min) = entry
         .doc
         .min_plugin_version
@@ -461,9 +458,12 @@ pub fn refresh(base_url: &str) {
     spawn("irl-provider-refresh", move || {
         let target = {
             let reg = registry().lock();
-            id_for(&reg, &base_url).and_then(|id| {
-                let e = reg.by_id.get(&id)?;
-                Some((id, e.doc.name.clone(), e.doc.ingests_endpoint.clone()))
+            entry_for(&reg, &base_url).map(|e| {
+                (
+                    e.doc.id.clone(),
+                    e.doc.name.clone(),
+                    e.doc.ingests_endpoint.clone(),
+                )
             })
         };
         let Some((id, name, endpoint)) = target else {
@@ -493,15 +493,14 @@ pub fn sign_out(base_url: &str) {
     spawn("irl-provider-signout", move || {
         let target = {
             let reg = registry().lock();
-            id_for(&reg, &base_url).and_then(|id| {
-                let e = reg.by_id.get(&id)?;
-                Some((
-                    id,
+            entry_for(&reg, &base_url).map(|e| {
+                (
+                    e.doc.id.clone(),
                     e.doc.name.clone(),
                     e.oidc.revocation_endpoint.clone(),
                     e.client_id.clone(),
                     e.session.refresh_token().map(str::to_owned),
-                ))
+                )
             })
         };
         let Some((id, name, revocation, client_id, refresh_token)) = target else {
@@ -530,11 +529,10 @@ fn resolve_with(
     }
     let target = {
         let reg = registry().lock();
-        id_for(&reg, &base_url).and_then(|id| {
-            let e = reg.by_id.get(&id)?;
+        entry_for(&reg, &base_url).and_then(|e| {
             e.session
                 .is_signed_in()
-                .then(|| (id, e.doc.ingests_endpoint.clone()))
+                .then(|| (e.doc.id.clone(), e.doc.ingests_endpoint.clone()))
         })
     };
     let (id, endpoint) = target.ok_or(ApiError::Unauthorized)?;
