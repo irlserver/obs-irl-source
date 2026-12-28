@@ -1,0 +1,14 @@
+deps/versions.env
+  h_10d2e54b37dca7 24-25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a0f0576c49731149f24da0dae131c566c87ab6f4",
+  "prompts": {},
+  "humans": {
+    "h_10d2e54b37dca7": {
+      "author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
