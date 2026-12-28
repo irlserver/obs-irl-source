@@ -229,7 +229,11 @@ impl ArrivalFloor {
 
     /// Record a video packet arriving at `received` with timestamp `pts`.
     pub fn note(&mut self, received: ObsNs, pts: PtsNs) {
-        self.first.get_or_insert(received);
+        let first = *self.first.get_or_insert(received);
+        if received.saturating_sub(first) >= self.max_wait_ns {
+            self.history.clear();
+            return;
+        }
         self.floor_ns = self.floor_ns.min(received.offset_from_pts(pts));
         self.history.push_back((received, self.floor_ns));
         let horizon = received.sub_ns(self.lookback_ns);
@@ -513,6 +517,9 @@ impl VideoDelay {
     /// Record arrival margin of a handed-over frame; starts a relax once a
     /// full continuous relax window needed strictly less floor.
     pub fn note_arrival(&mut self, a: FrameArrival) -> Option<DelayRelax> {
+        if matches!(self.floor, DelayFloor::None) {
+            return None;
+        }
         let tick = a.tick_ns as i64;
         let need_ns = a.received.offset_from_pts(a.pts) + tick;
         if let DelayFloor::Slewing {

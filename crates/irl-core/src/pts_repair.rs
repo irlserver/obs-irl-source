@@ -54,19 +54,23 @@ pub struct PtsRepair {
     tb_den: i32,
     small_gap_ms: i32,
     large_gap_ms: i32,
+    relock_step: i64,
     state: Option<Timeline>,
 }
 
 impl PtsRepair {
     /// Create repair state for a stream time base and gap thresholds (ms).
     pub fn new(small_gap_ms: i32, large_gap_ms: i32, tb_num: i32, tb_den: i32) -> Self {
-        Self {
+        let mut repair = Self {
             tb_num,
             tb_den,
             small_gap_ms,
             large_gap_ms,
+            relock_step: 1,
             state: None,
-        }
+        };
+        repair.relock_step = repair.ms_to_ts_ceil(consts::PTS_RELOCK_STEP_MS);
+        repair
     }
 
     /// Forget the timeline; the next frame starts a new one.
@@ -106,6 +110,9 @@ impl PtsRepair {
         };
         let expected = prev.last_pts + prev.last_duration;
         let gap = pts - expected;
+        if gap == 0 {
+            return self.set_aligned(pts, next_dur, PtsAction::Pass, 0);
+        }
         let gap_ms = self.ts_to_ms(gap.abs());
 
         // Aligned (under 1 ms or within 1 time-base tick, e.g. 44.1 kHz on 90 kHz).
@@ -155,7 +162,7 @@ impl PtsRepair {
     ) -> Verdict {
         let expected = prev.last_pts + prev.last_duration;
         let gap = pts - expected;
-        let step = self.ms_to_ts_ceil(consts::PTS_RELOCK_STEP_MS);
+        let step = self.relock_step;
         let next_small_gap = match prev.small_gap {
             SmallGap::Relocking => SmallGap::Relocking,
             SmallGap::Counting {

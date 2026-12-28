@@ -102,6 +102,12 @@ impl AudioIntake {
         if self.consume_startup_warmup(shared, frame.nb_samples(), fmt.rate() as i32) {
             return;
         }
+        if shared.hot.wait_for_keyframe.load(Relaxed)
+            && flags.has_video_stream
+            && !shared.video_flags.first_keyframe.load(Relaxed)
+        {
+            return;
+        }
 
         let inserted_silence = match verdict.action {
             PtsAction::Silence { duration_ms } if duration_ms > 0 => {
@@ -119,12 +125,6 @@ impl AudioIntake {
         else {
             return;
         };
-        if shared.hot.wait_for_keyframe.load(Relaxed)
-            && flags.has_video_stream
-            && !shared.video_flags.first_keyframe.load(Relaxed)
-        {
-            return;
-        }
 
         let sample_count = out_samples as usize * fmt.channels();
         let pcm: &[f32] = if in_scratch {

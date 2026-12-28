@@ -111,6 +111,12 @@ pub(crate) fn rescale_near(a: i64, b: i64, c: i64) -> i64 {
     if c <= 0 || b < 0 {
         return i64::MIN;
     }
+    if a >= 0
+        && let Some(prod) = a.checked_mul(b)
+        && let Some(num) = prod.checked_add(c / 2)
+    {
+        return num / c;
+    }
     let sign = if a < 0 { -1i128 } else { 1i128 };
     let v = sign * ((i128::from(a).abs() * i128::from(b) + i128::from(c) / 2) / i128::from(c));
     v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
@@ -413,6 +419,9 @@ pub fn aligning_read_frames(fill_frames: i64, target_frames: i64, base_frames: i
 pub fn frames_to_ns(frames: u64, rate: u32) -> u64 {
     if rate == 0 {
         return 0;
+    }
+    if let Some(num) = frames.checked_mul(1_000_000_000) {
+        return num / u64::from(rate);
     }
     (u128::from(frames) * 1_000_000_000 / u128::from(rate)) as u64
 }

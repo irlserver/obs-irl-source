@@ -278,6 +278,9 @@ impl AudioBuffer {
         let Some(chunk) = self.chunks.front() else {
             return PtsNs(0);
         };
+        if chunk.read_offset == 0 {
+            return chunk.pts;
+        }
         chunk
             .pts
             .add_ns(samples_to_ns(chunk.read_offset, self.format))
@@ -310,8 +313,8 @@ fn capacity_samples(format: AudioFormat, max_ms: i32) -> usize {
 }
 
 fn samples_to_ns(samples: usize, format: AudioFormat) -> i64 {
-    let frames = (samples / format.channels()) as u128;
-    (frames * 1_000_000_000 / u128::from(format.rate())) as i64
+    let frames = (samples / format.channels()) as u64;
+    crate::timing::frames_to_ns(frames, format.rate()) as i64
 }
 
 #[cfg(test)]

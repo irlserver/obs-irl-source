@@ -112,6 +112,7 @@ pub struct VideoThread {
     pub(crate) scaler: Option<Scaler>,
     pub(crate) sws_src: Option<(i32, i32, AVPixelFormat)>,
     pub(crate) nv12_scratch: Vec<u8>,
+    pub(crate) nv12_cached_pts: Option<i64>,
     pub(crate) color_cache: Option<(ColorCacheKey, obs::ColorParams)>,
     pub(crate) fallback_anchor: Option<(u64, FallbackAnchor)>,
     play_head: PlayHead,
@@ -152,6 +153,7 @@ impl VideoThread {
             scaler: None,
             sws_src: None,
             nv12_scratch: Vec::new(),
+            nv12_cached_pts: None,
             color_cache: None,
             fallback_anchor: None,
             play_head: PlayHead::unanchored(),
@@ -212,7 +214,7 @@ impl VideoThread {
     }
 
     fn finish(&mut self) {
-        self.pacing.drain();
+        self.pacing.clear();
         self.decoded.clear();
         if let TransferPool::Active(slot) = &mut self.xfer_pool {
             *slot = None;
@@ -278,7 +280,8 @@ impl VideoThread {
     fn end_connection(&mut self, end: ConnectionEnd) {
         self.decoder = None;
         self.state.reset();
-        self.pacing.drain();
+        self.pacing.clear();
+        self.nv12_cached_pts = None;
         self.fallback_anchor = None;
         self.shared.conn.total_video_frames.store(0, Relaxed);
         self.shared.conn.request_fallback_reanchor();

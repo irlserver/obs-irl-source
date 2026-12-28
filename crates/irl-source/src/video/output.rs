@@ -235,6 +235,7 @@ impl VideoThread {
                 pix_fmt as i32
             );
             self.sws_src = Some((width, height, pix_fmt));
+            self.nv12_cached_pts = None;
         }
 
         let stride = width as usize;
@@ -242,19 +243,24 @@ impl VideoThread {
         let need = y_size + stride * (height as usize).div_ceil(2);
         if self.nv12_scratch.len() < need {
             self.nv12_scratch.resize(need, 0);
+            self.nv12_cached_pts = None;
         }
 
-        let scaler = match self.scaler.take().map_or_else(Scaler::new, Ok) {
-            Ok(scaler) => self.scaler.insert(scaler),
-            Err(err) => {
+        let frame_pts = frame.pts();
+        if self.nv12_cached_pts != Some(frame_pts) {
+            let scaler = match self.scaler.take().map_or_else(Scaler::new, Ok) {
+                Ok(scaler) => self.scaler.insert(scaler),
+                Err(err) => {
+                    irl_warn!("swscale conversion failed: {err}");
+                    return false;
+                }
+            };
+            let (y, uv) = self.nv12_scratch.split_at_mut(y_size);
+            if let Err(err) = scaler.scale_into_nv12(frame, y, uv, width) {
                 irl_warn!("swscale conversion failed: {err}");
                 return false;
             }
-        };
-        let (y, uv) = self.nv12_scratch.split_at_mut(y_size);
-        if let Err(err) = scaler.scale_into_nv12(frame, y, uv, width) {
-            irl_warn!("swscale conversion failed: {err}");
-            return false;
+            self.nv12_cached_pts = Some(frame_pts);
         }
 
         let color_params = self.resolve_color_params(VideoFormat::Nv12, cs, range);

@@ -44,21 +44,19 @@ fn conceal_fade_frames(rate: u32, max_frames: usize) -> usize {
     frames.min(max_frames)
 }
 
-/// Apply a per-frame gain function over interleaved `samples` starting at frame `start`.
-fn scale_frames(
+/// Apply a linear per-frame gain ramp `start_gain + idx * step` over
+/// `count` interleaved frames starting at frame `start`.
+fn scale_linear_ramp(
     samples: &mut [f32],
     channels: usize,
     start: usize,
     count: usize,
-    mut gain: impl FnMut(usize) -> f32,
+    (start_gain, step): (f32, f32),
 ) {
-    for (idx, frame) in samples
-        .chunks_exact_mut(channels)
-        .skip(start)
-        .take(count)
-        .enumerate()
-    {
-        let g = gain(idx);
+    let lo = start * channels;
+    let hi = lo + count * channels;
+    for (idx, frame) in samples[lo..hi].chunks_exact_mut(channels).enumerate() {
+        let g = start_gain + idx as f32 * step;
         for sample in frame {
             *sample *= g;
         }
@@ -72,9 +70,8 @@ pub fn apply_fade_in(samples: &mut [f32], channels: usize, rate: u32) {
     }
     let count = conceal_fade_frames(rate, samples.len() / channels);
     if count > 0 {
-        scale_frames(samples, channels, 0, count, |f| {
-            (f + 1) as f32 / count as f32
-        });
+        let inv = 1.0 / count as f32;
+        scale_linear_ramp(samples, channels, 0, count, (inv, inv));
     }
 }
 
@@ -86,9 +83,14 @@ pub fn apply_fade_out(samples: &mut [f32], channels: usize, rate: u32) {
     let frames = samples.len() / channels;
     let count = conceal_fade_frames(rate, frames);
     if count > 0 {
-        scale_frames(samples, channels, frames - count, count, |f| {
-            (count - 1 - f) as f32 / count as f32
-        });
+        let inv = 1.0 / count as f32;
+        scale_linear_ramp(
+            samples,
+            channels,
+            frames - count,
+            count,
+            ((count - 1) as f32 * inv, -inv),
+        );
     }
 }
 
@@ -99,25 +101,32 @@ pub fn apply_full_fade_out(samples: &mut [f32], channels: usize) {
     }
     let frames = samples.len() / channels;
     if frames > 0 {
-        scale_frames(samples, channels, 0, frames, |f| {
-            1.0 - f as f32 / frames as f32
-        });
+        let inv = 1.0 / frames as f32;
+        scale_linear_ramp(samples, channels, 0, frames, (1.0, -inv));
     }
 }
 
 /// Fill `samples` with silence that decays smoothly from `last` to zero.
 pub fn shape_silence_from_last(samples: &mut [f32], channels: usize, rate: u32, last: &LastSample) {
-    samples.fill(0.0);
     let Some(prev) = last.for_channels(channels) else {
+        samples.fill(0.0);
         return;
     };
     let count = conceal_fade_frames(rate, samples.len() / channels);
-    for (f, frame) in samples.chunks_exact_mut(channels).take(count).enumerate() {
-        let gain = 1.0 - (f + 1) as f32 / count as f32;
-        for (dst, &src) in frame.iter_mut().zip(prev) {
-            *dst = src * gain;
+    let fade_samples = count * channels;
+    if count > 0 {
+        let inv = 1.0 / count as f32;
+        for (f, frame) in samples[..fade_samples]
+            .chunks_exact_mut(channels)
+            .enumerate()
+        {
+            let gain = 1.0 - (f + 1) as f32 * inv;
+            for (dst, &src) in frame.iter_mut().zip(prev) {
+                *dst = src * gain;
+            }
         }
     }
+    samples[fade_samples..].fill(0.0);
 }
 
 /// Continue a fade-in ramp of `total` frames with `remaining` frames left;
@@ -127,9 +136,9 @@ pub fn apply_fade_in_ramp(samples: &mut [f32], channels: usize, remaining: u32, 
         return remaining;
     }
     let count = (samples.len() / channels).min(remaining as usize);
-    scale_frames(samples, channels, 0, count, |f| {
-        (total - remaining + f as u32) as f32 / total as f32
-    });
+    let inv = 1.0 / total as f32;
+    let start_gain = (total - remaining) as f32 * inv;
+    scale_linear_ramp(samples, channels, 0, count, (start_gain, inv));
     remaining - count as u32
 }
 

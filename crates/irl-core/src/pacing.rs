@@ -86,7 +86,7 @@ impl<F> PacingQueue<F> {
         if newest.pts.delta_ns(pts) < i64::from(consts::LARGE_GAP_MS) * 1_000_000 {
             return 0;
         }
-        self.drain().len()
+        self.clear()
     }
 
     /// Re-derive every queued frame's due time from the current offset/floor.
@@ -125,6 +125,14 @@ impl<F> PacingQueue<F> {
         let entry = self.entries.pop_front()?;
         self.bytes -= entry.bytes;
         Some(entry.frame)
+    }
+
+    /// Drop all queued frames in place without allocating; returns count dropped.
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        self.bytes = 0;
+        n
     }
 
     /// Drain everything.
