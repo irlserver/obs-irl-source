@@ -96,6 +96,8 @@ enum DelayBanner {
     Shown,
 }
 
+pub(crate) type ColorCacheKey = (obs::VideoFormat, obs::ColorSpace, obs::ColorRange);
+
 /// Video-thread-owned state (never shared or locked).
 pub struct VideoThread {
     pub(crate) shared: Arc<Shared>,
@@ -110,6 +112,7 @@ pub struct VideoThread {
     pub(crate) scaler: Option<Scaler>,
     pub(crate) sws_src: Option<(i32, i32, AVPixelFormat)>,
     pub(crate) nv12_scratch: Vec<u8>,
+    pub(crate) color_cache: Option<(ColorCacheKey, obs::ColorParams)>,
     pub(crate) fallback_anchor: Option<(u64, FallbackAnchor)>,
     play_head: PlayHead,
     handed_since_tick: HandedSinceTick,
@@ -149,6 +152,7 @@ impl VideoThread {
             scaler: None,
             sws_src: None,
             nv12_scratch: Vec::new(),
+            color_cache: None,
             fallback_anchor: None,
             play_head: PlayHead::unanchored(),
             handed_since_tick: HandedSinceTick::default(),
@@ -300,10 +304,15 @@ impl VideoThread {
 
     /// Transfer a decoded frame to system memory and enqueue it for pacing.
     pub fn pace_decoded(&mut self, frame: Frame, received: ObsNs) {
-        let sysmem = self.to_sysmem(&frame);
-        let base = sysmem.as_ref().map_or(ObsNs(0), |f| self.base_due(f));
-        drop(frame);
+        let sysmem = if frame.is_hw() {
+            let out = self.to_sysmem(&frame);
+            drop(frame);
+            out
+        } else {
+            Some(frame)
+        };
         let Some(f) = sysmem else { return };
+        let base = self.base_due(&f);
 
         let pts = PtsNs(f.pts());
         self.drop_older_timeline(pts);

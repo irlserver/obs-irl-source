@@ -5,12 +5,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use ffmpeg::sys::{AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 use ffmpeg::{AVPixelFormat, Frame, FramePool, Scaler};
 use irl_core::{ObsNs, PtsNs, consts, timing};
-use obs::{ColorRange, ColorSpace, VideoFormat, VideoFrame};
+use obs::{ColorParams, ColorRange, ColorSpace, VideoFormat, VideoFrame};
 
 use crate::video::thread::{CachedOffset, FallbackAnchor, TransferPool, VideoThread};
-
-const MAX_PLANES: usize = 8;
-type PlaneSlice<'a> = (&'a [u8], u32);
 
 #[must_use]
 #[expect(
@@ -173,6 +170,23 @@ impl VideoThread {
             .map(|c| c.offset_ns)
     }
 
+    fn resolve_color_params(
+        &mut self,
+        format: VideoFormat,
+        cs: ColorSpace,
+        range: ColorRange,
+    ) -> ColorParams {
+        let key = (format, cs, range);
+        if let Some((cached_key, params)) = self.color_cache
+            && cached_key == key
+        {
+            return params;
+        }
+        let params = ColorParams::resolve(format, cs, range);
+        self.color_cache = Some((key, params));
+        params
+    }
+
     /// Hand a system-memory frame to OBS (zero-copy when OBS supports the format, else swscale → NV12).
     pub fn output_frame(&mut self, frame: &Frame, timestamp: ObsNs) -> bool {
         let colors = frame.colorimetry();
@@ -180,24 +194,19 @@ impl VideoThread {
         let range = convert_color_range(colors.color_range);
 
         let obs_fmt = avpixfmt_to_obs(frame.pix_fmt());
-        let planes = frame.plane_count().min(MAX_PLANES);
-        let mut lent: [Option<PlaneSlice<'_>>; MAX_PLANES] = [None; MAX_PLANES];
-        let direct = obs_fmt != VideoFormat::None
-            && planes > 0
-            && (0..planes).all(|i| {
-                let Some(data) = frame.plane(i) else {
-                    return false;
-                };
-                lent[i] = Some((data, frame.plane_linesize(i) as u32));
-                true
-            });
+        let (lent, planes) = if obs_fmt == VideoFormat::None {
+            ([None; 8], 0)
+        } else {
+            frame.planes()
+        };
 
-        if direct {
+        if planes > 0 {
+            let color_params = self.resolve_color_params(obs_fmt, cs, range);
             let mut obs_frame =
                 VideoFrame::new(frame.width() as u32, frame.height() as u32, obs_fmt)
                     .timestamp(timestamp.as_ns())
-                    .colorimetry(cs, range);
-            for (index, plane) in lent.iter().enumerate() {
+                    .color_params(&color_params);
+            for (index, plane) in lent.iter().take(planes).enumerate() {
                 if let Some((data, linesize)) = *plane {
                     obs_frame = obs_frame.plane(index, data, linesize);
                 }
@@ -248,9 +257,10 @@ impl VideoThread {
             return false;
         }
 
+        let color_params = self.resolve_color_params(VideoFormat::Nv12, cs, range);
         let obs_frame = VideoFrame::new(width as u32, height as u32, VideoFormat::Nv12)
             .timestamp(timestamp.as_ns())
-            .colorimetry(cs, range)
+            .color_params(&color_params)
             .plane(0, &self.nv12_scratch[..y_size], width as u32)
             .plane(1, &self.nv12_scratch[y_size..need], width as u32);
         self.sink.output_video(&obs_frame);

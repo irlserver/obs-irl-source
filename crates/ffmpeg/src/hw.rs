@@ -68,6 +68,9 @@ pub struct FramePool {
     fmt: AVPixelFormat,
     width: i32,
     height: i32,
+    linesizes: [i32; 4],
+    offsets: [usize; 4],
+    plane_count: usize,
 }
 
 // SAFETY: AVBufferPool is internally synchronised; owned by the video thread.
@@ -75,9 +78,41 @@ unsafe impl Send for FramePool {}
 
 impl FramePool {
     pub fn new(fmt: AVPixelFormat, src_width: i32, src_height: i32) -> Result<(Self, usize)> {
+        const DUMMY_BASE: usize = XFER_PLANE_ALIGN as usize;
         let width = ffalign(src_width, XFER_DIM_ALIGN);
         let height = ffalign(src_height, XFER_DIM_ALIGN);
-        let size = crate::image_buffer_size(fmt, width, height, XFER_PLANE_ALIGN)?;
+
+        // Precompute plane linesizes and byte offsets once using a non-null
+        // 64-byte-aligned base address; `av_image_fill_arrays` only computes
+        // pointer arithmetic and returns the required buffer size.
+        let mut ptrs = [core::ptr::null_mut::<u8>(); 4];
+        let mut linesizes = [0i32; 4];
+        // SAFETY: `ptrs` and `linesizes` are 4-element arrays as required by
+        // `av_image_fill_arrays`; it never dereferences `src`.
+        let ret = unsafe {
+            ffmpeg_sys_next::av_image_fill_arrays(
+                ptrs.as_mut_ptr(),
+                linesizes.as_mut_ptr(),
+                core::ptr::without_provenance_mut::<u8>(DUMMY_BASE),
+                fmt,
+                width,
+                height,
+                XFER_PLANE_ALIGN,
+            )
+        };
+        Error::check(ret)?;
+        let size = ret as usize;
+
+        let mut offsets = [0usize; 4];
+        let mut plane_count = 0;
+        for i in 0..4 {
+            if ptrs[i].is_null() {
+                break;
+            }
+            offsets[i] = ptrs[i].addr() - DUMMY_BASE;
+            plane_count += 1;
+        }
+
         // SAFETY: `size` is positive; null allocator uses default `av_buffer_alloc`.
         let pool = unsafe { ffmpeg_sys_next::av_buffer_pool_init(size, None) };
         if pool.is_null() {
@@ -89,6 +124,9 @@ impl FramePool {
                 fmt,
                 width,
                 height,
+                linesizes,
+                offsets,
+                plane_count,
             },
             size,
         ))
@@ -118,29 +156,20 @@ impl FramePool {
             unsafe { ffmpeg_sys_next::av_buffer_unref(&raw mut buf) };
             return Err(Error::nomem());
         };
-        // SAFETY: `frame` is blank and `buf->data` has the exact buffer size computed in `new`.
-        let ret = unsafe {
+        // SAFETY: `frame` is blank and `buf->data` has the exact buffer size and
+        // alignment computed by `av_image_fill_arrays` in `new()`.
+        unsafe {
             let raw = frame.as_mut_ptr();
             (*raw).format = self.fmt as core::ffi::c_int;
             (*raw).width = self.width;
             (*raw).height = self.height;
-            ffmpeg_sys_next::av_image_fill_arrays(
-                (*raw).data.as_mut_ptr(),
-                (*raw).linesize.as_mut_ptr(),
-                (*buf).data,
-                self.fmt,
-                self.width,
-                self.height,
-                XFER_PLANE_ALIGN,
-            )
-        };
-        if ret < 0 {
-            // SAFETY: `buf` was not attached to `frame` yet.
-            unsafe { ffmpeg_sys_next::av_buffer_unref(&raw mut buf) };
-            return Err(Error(ret));
+            let base = (*buf).data;
+            for i in 0..self.plane_count {
+                (*raw).data[i] = base.add(self.offsets[i]);
+                (*raw).linesize[i] = self.linesizes[i];
+            }
+            (*raw).buf[0] = buf;
         }
-        // SAFETY: `frame` is blank, so `buf[0]` takes ownership of the pool buffer.
-        unsafe { (*frame.as_mut_ptr()).buf[0] = buf };
         Ok(frame)
     }
 }

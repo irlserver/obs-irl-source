@@ -65,10 +65,12 @@ fn drain(
             }
             Ok(()) => {
                 state.burst.on_ok();
-                if let Some(frame) = intake::handle_frame(shared, state, scratch, tb, codec_id) {
+                if let Some(frame) = intake::handle_frame_take(shared, state, scratch, tb, codec_id)
+                {
                     out.push(frame);
+                } else {
+                    scratch.unref();
                 }
-                scratch.unref();
             }
         }
     }

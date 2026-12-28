@@ -188,10 +188,10 @@ impl CodecContext {
         Error::check(unsafe { ffmpeg_sys_next::avcodec_send_packet(self.ptr, pkt.as_ptr()) })
     }
 
-    /// `avcodec_receive_frame` into `frame` (unrefs it first).
+    /// `avcodec_receive_frame` into `frame` (libavcodec unconditionally unrefs `frame` first).
     pub fn receive_frame(&mut self, frame: &mut Frame) -> Result<()> {
-        frame.unref();
-        // SAFETY: `self.ptr` is an open decoder and `frame` is a live frame.
+        // SAFETY: `self.ptr` is an open decoder and `frame` is a live frame;
+        // `avcodec_receive_frame` calls `av_frame_unref(frame)` as its first step.
         Error::check(unsafe {
             ffmpeg_sys_next::avcodec_receive_frame(self.ptr, frame.as_mut_ptr())
         })

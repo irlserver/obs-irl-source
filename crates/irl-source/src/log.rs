@@ -1,5 +1,7 @@
 //! `[irl-source]`-prefixed logging over `obs::log::blog` with URL/credential redaction.
 
+use std::borrow::Cow;
+
 pub const PREFIX: &str = "irl-source";
 
 macro_rules! irl_log {
@@ -26,7 +28,7 @@ macro_rules! irl_debug {
 
 #[doc(hidden)]
 pub fn emit(level: obs::log::Level, args: std::fmt::Arguments<'_>) {
-    obs::log::blog_prefixed(level, PREFIX, &args.to_string());
+    obs::log::blog_prefixed_fmt(level, PREFIX, args);
 }
 
 /// Redacted input URL: protocol, hostname and port only (no credentials/path/query).
@@ -67,10 +69,23 @@ const SENSITIVE_PARAMS: &[&str] = &[
 /// Strip URL credentials and sensitive query-parameter values from an FFmpeg log line.
 #[must_use]
 pub fn redacted_log_line(line: &str) -> String {
-    redact_sensitive_params(&redact_urls(line))
+    redacted_log_line_cow(line).into_owned()
 }
 
-fn redact_urls(line: &str) -> String {
+fn redacted_log_line_cow(line: &str) -> Cow<'_, str> {
+    match redact_urls(line) {
+        Cow::Borrowed(s) => redact_sensitive_params(s),
+        Cow::Owned(s) => match redact_sensitive_params(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(s2) => Cow::Owned(s2),
+        },
+    }
+}
+
+fn redact_urls(line: &str) -> Cow<'_, str> {
+    if !line.contains("://") {
+        return Cow::Borrowed(line);
+    }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -103,10 +118,13 @@ fn redact_urls(line: &str) -> String {
         i = end;
     }
     out.push_str(&line[i..]);
-    out
+    Cow::Owned(out)
 }
 
-fn redact_sensitive_params(line: &str) -> String {
+fn redact_sensitive_params(line: &str) -> Cow<'_, str> {
+    if !line.contains('=') {
+        return Cow::Borrowed(line);
+    }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -140,7 +158,7 @@ fn redact_sensitive_params(line: &str) -> String {
         }
     }
     out.push_str(&line[i..]);
-    out
+    Cow::Owned(out)
 }
 
 fn redacted_url_str(url: &str) -> String {
@@ -155,6 +173,6 @@ pub fn route_ffmpeg_log() {
             ffmpeg::log::Level::Warning => obs::log::Level::Warning,
             ffmpeg::log::Level::Info => obs::log::Level::Info,
         };
-        irl_log!(level, "[ffmpeg] {}", redacted_log_line(line));
+        irl_log!(level, "[ffmpeg] {}", redacted_log_line_cow(line));
     });
 }

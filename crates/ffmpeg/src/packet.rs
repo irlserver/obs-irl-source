@@ -60,6 +60,15 @@ impl Packet {
         Ok(dst)
     }
 
+    /// Move this packet's buffer and side data into a new packet (`av_packet_move_ref`),
+    /// leaving `self` cleanly unreferenced with zero refcount traffic or side-data copies.
+    pub fn take(&mut self) -> Result<Self> {
+        let dst = Self::new()?;
+        // SAFETY: `dst.0` is blank and `self.0` is live.
+        unsafe { ffmpeg_sys_next::av_packet_move_ref(dst.0, self.0) };
+        Ok(dst)
+    }
+
     #[must_use]
     pub fn size(&self) -> i32 {
         // SAFETY: `self.0` is live.

@@ -22,7 +22,7 @@ pub use properties::{
 };
 pub use scene::{Scene, SceneItem, TransformInfo, VideoInfo};
 pub use source::{MediaState, OwnedSource, Source, SourceHandle, register_source};
-pub use video::{ColorRange, ColorSpace, VideoFormat, VideoFrame};
+pub use video::{ColorParams, ColorRange, ColorSpace, VideoFormat, VideoFrame};
 
 /// Re-exported for raw OBS bitmask constants (`OBS_SOURCE_*`, `OBS_ALIGN_*`, etc.).
 pub use obs_sys as sys;

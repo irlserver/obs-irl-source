@@ -84,10 +84,16 @@ impl AudioChunk {
     }
 }
 
+/// Cap on recycled chunk buffers held in [`AudioBuffer::free`].
+const FREE_POOL_MAX: usize = 32;
+/// Buffers larger than this (64 KiB of `f32`) are dropped instead of pooled.
+const FREE_POOL_MAX_CAP: usize = 16_384;
+
 /// Chunk-owned PTS-aware interleaved `f32` jitter buffer.
 #[derive(Debug)]
 pub struct AudioBuffer {
     chunks: VecDeque<AudioChunk>,
+    free: Vec<Vec<f32>>,
     total_samples: usize,
     format: AudioFormat,
     max_samples: usize,
@@ -99,6 +105,7 @@ impl AudioBuffer {
     pub fn new(format: AudioFormat, target_ms: i32, max_ms: i32) -> Self {
         Self {
             chunks: VecDeque::with_capacity(64),
+            free: Vec::new(),
             total_samples: 0,
             format,
             max_samples: capacity_samples(format, max_ms),
@@ -128,8 +135,17 @@ impl AudioBuffer {
 
     /// Drop everything queued.
     pub fn flush(&mut self) {
-        self.chunks.clear();
+        while let Some(chunk) = self.chunks.pop_front() {
+            self.recycle(chunk.pcm);
+        }
         self.total_samples = 0;
+    }
+
+    fn recycle(&mut self, mut pcm: Vec<f32>) {
+        if self.free.len() < FREE_POOL_MAX && pcm.capacity() <= FREE_POOL_MAX_CAP {
+            pcm.clear();
+            self.free.push(pcm);
+        }
     }
 
     /// Append interleaved `f32` `samples` stamped with `pts`. Drops oldest samples
@@ -153,9 +169,11 @@ impl AudioBuffer {
             self.discard_front(overflow);
         }
 
+        let mut pcm = self.free.pop().unwrap_or_default();
+        pcm.extend_from_slice(samples);
         self.chunks.push_back(AudioChunk {
             pts,
-            pcm: samples.to_vec(),
+            pcm,
             read_offset: 0,
         });
         self.total_samples += samples.len();
@@ -178,8 +196,10 @@ impl AudioBuffer {
             out[written..written + n].copy_from_slice(&front.tail()[..n]);
             written += n;
             front.read_offset += n;
-            if front.remaining() == 0 {
-                self.chunks.pop_front();
+            if front.remaining() == 0
+                && let Some(chunk) = self.chunks.pop_front()
+            {
+                self.recycle(chunk.pcm);
             }
         }
         self.total_samples -= written;
@@ -223,6 +243,7 @@ impl AudioBuffer {
                 break;
             };
             self.total_samples -= chunk.remaining();
+            self.recycle(chunk.pcm);
             trimmed += 1;
         }
         (trimmed, self.peek_state())
@@ -271,7 +292,9 @@ impl AudioBuffer {
             if count >= rem {
                 count -= rem;
                 self.total_samples -= rem;
-                self.chunks.pop_front();
+                if let Some(chunk) = self.chunks.pop_front() {
+                    self.recycle(chunk.pcm);
+                }
             } else {
                 front.read_offset += count;
                 self.total_samples -= count;

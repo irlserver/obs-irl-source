@@ -149,7 +149,7 @@ impl Receiver {
             .map(|d| PtsNs(ffmpeg::rescale_q(d, video_tb, ffmpeg::NS_TIME_BASE)));
         note_video_arrival(&self.shared, received, pts, dts);
 
-        match self.pkt.new_ref() {
+        match self.pkt.take() {
             Ok(packet) => self.shared.video.push_packet(
                 TimedPacket {
                     packet,
@@ -161,7 +161,7 @@ impl Receiver {
             ),
             Err(err) => {
                 self.shared.lifetime.video_pkt_dropped.fetch_add(1, Relaxed);
-                irl_warn!("Could not reference a video packet ({err}); frame dropped");
+                irl_warn!("Could not move a video packet ({err}); frame dropped");
             }
         }
     }

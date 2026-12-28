@@ -87,6 +87,34 @@ pub fn handle_frame(
     tb: ffmpeg::Rational,
     codec_id: ffmpeg::AVCodecID,
 ) -> Option<ffmpeg::Frame> {
+    let pts = accept_frame(shared, state, frame, tb, codec_id)?;
+    let mut queued = frame.new_ref().ok()?;
+    queued.set_pts(pts.as_ns());
+    Some(queued)
+}
+
+/// Same as [`handle_frame`], moving buffers out of `frame` (`av_frame_move_ref`)
+/// instead of refcounting and copying side data.
+pub fn handle_frame_take(
+    shared: &Shared,
+    state: &mut DecodeState,
+    frame: &mut ffmpeg::Frame,
+    tb: ffmpeg::Rational,
+    codec_id: ffmpeg::AVCodecID,
+) -> Option<ffmpeg::Frame> {
+    let pts = accept_frame(shared, state, frame, tb, codec_id)?;
+    let mut queued = frame.take().ok()?;
+    queued.set_pts(pts.as_ns());
+    Some(queued)
+}
+
+fn accept_frame(
+    shared: &Shared,
+    state: &mut DecodeState,
+    frame: &ffmpeg::Frame,
+    tb: ffmpeg::Rational,
+    codec_id: ffmpeg::AVCodecID,
+) -> Option<PtsNs> {
     let Some(pts) = frame.best_effort_pts() else {
         if !state.missing_pts_logged {
             irl_warn!("Dropping video frame without valid PTS");
@@ -130,9 +158,7 @@ pub fn handle_frame(
         irl_info!("First video frame decoded");
     }
 
-    let mut queued = frame.new_ref().ok()?;
-    queued.set_pts(pts.as_ns());
-    Some(queued)
+    Some(pts)
 }
 
 fn check_keyframe_gate(shared: &Shared, state: &mut DecodeState, frame: &ffmpeg::Frame) -> bool {

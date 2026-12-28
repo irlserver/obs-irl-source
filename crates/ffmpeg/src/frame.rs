@@ -12,6 +12,9 @@ pub struct Colorimetry {
     pub color_trc: ffmpeg_sys_next::AVColorTransferCharacteristic,
 }
 
+/// Borrowed video plane `(bytes, linesize_bytes)`.
+pub type PlaneSlice<'a> = (&'a [u8], u32);
+
 /// Owned `AVFrame*` with atomic refcounted buffers (`Send`).
 pub struct Frame(*mut ffmpeg_sys_next::AVFrame);
 
@@ -45,6 +48,15 @@ impl Frame {
         let dst = Self::new()?;
         // SAFETY: `dst.0` is blank and `self.0` is live.
         Error::check(unsafe { ffmpeg_sys_next::av_frame_ref(dst.0, self.0) })?;
+        Ok(dst)
+    }
+
+    /// Move this frame's buffers and side data into a new frame (`av_frame_move_ref`),
+    /// leaving `self` cleanly unreferenced with zero refcount traffic or side-data copies.
+    pub fn take(&mut self) -> Result<Self> {
+        let dst = Self::new()?;
+        // SAFETY: `dst.0` is blank and `self.0` is live.
+        unsafe { ffmpeg_sys_next::av_frame_move_ref(dst.0, self.0) };
         Ok(dst)
     }
 
@@ -159,17 +171,84 @@ impl Frame {
         Some(unsafe { core::slice::from_raw_parts(data, len) })
     }
 
+    /// Borrow all valid planes `(data, linesize)` in one descriptor lookup.
+    /// Returns `(planes, count)` where `count` is the number of contiguous
+    /// non-null planes; if any expected plane has invalid geometry, `count` is 0.
+    #[must_use]
+    pub fn planes(&self) -> ([Option<PlaneSlice<'_>>; 8], usize) {
+        let mut out = [None; 8];
+        let fmt = self.pix_fmt();
+        // SAFETY: returns a static descriptor or null.
+        let desc = unsafe { ffmpeg_sys_next::av_pix_fmt_desc_get(fmt) };
+        if desc.is_null() {
+            return (out, 0);
+        }
+        // SAFETY: `desc` is a live static descriptor; `comp` has 4 entries.
+        let (nb_components, log2_chroma_h, comp) = unsafe {
+            (
+                (*desc).nb_components as usize,
+                (*desc).log2_chroma_h,
+                (*desc).comp,
+            )
+        };
+        let mut max_plane: Option<usize> = None;
+        let mut full_height = [false; 8];
+        let mut present = [false; 8];
+        for (c, component) in comp.iter().enumerate().take(nb_components.min(4)) {
+            let p = component.plane as usize;
+            if p < 8 {
+                present[p] = true;
+                full_height[p] |= c == 0 || c == 3;
+                max_plane = Some(max_plane.map_or(p, |m| m.max(p)));
+            }
+        }
+        let Some(last) = max_plane else {
+            return (out, 0);
+        };
+        let expected = last + 1;
+        let height = self.height();
+        if height <= 0 {
+            return (out, 0);
+        }
+        let chroma_h = if log2_chroma_h == 0 {
+            height
+        } else {
+            -((-height) >> log2_chroma_h)
+        };
+        let mut count = 0;
+        for i in 0..expected {
+            // SAFETY: `self.0` is live and `i < 8 == AV_NUM_DATA_POINTERS`.
+            let (data, linesize) = unsafe { ((*self.0).data[i], (*self.0).linesize[i]) };
+            if data.is_null() {
+                break;
+            }
+            if !present[i] || linesize <= 0 {
+                return ([None; 8], 0);
+            }
+            let h = if i == 0 || full_height[i] {
+                height
+            } else {
+                chroma_h
+            };
+            let Some(len) = usize::try_from(h)
+                .ok()
+                .and_then(|h| usize::try_from(linesize).ok()?.checked_mul(h))
+            else {
+                return ([None; 8], 0);
+            };
+            if len == 0 {
+                return ([None; 8], 0);
+            }
+            // SAFETY: `data` has at least `linesize * h` addressable bytes for `&self`.
+            let slice = unsafe { core::slice::from_raw_parts(data, len) };
+            out[i] = Some((slice, linesize as u32));
+            count += 1;
+        }
+        (out, count)
+    }
+
     fn plane_height(&self, index: usize) -> Option<i32> {
         let fmt = self.pix_fmt();
-        // SAFETY: accepts any AVPixelFormat.
-        let planes = unsafe { ffmpeg_sys_next::av_pix_fmt_count_planes(fmt) };
-        if planes <= 0 || index >= planes as usize {
-            return None;
-        }
-        let height = self.height();
-        if index == 0 {
-            return Some(height);
-        }
         // SAFETY: returns a static descriptor or null.
         let desc = unsafe { ffmpeg_sys_next::av_pix_fmt_desc_get(fmt) };
         if desc.is_null() {
@@ -194,7 +273,8 @@ impl Frame {
         if !found {
             return None;
         }
-        Some(if full_height || log2_chroma_h == 0 {
+        let height = self.height();
+        Some(if index == 0 || full_height || log2_chroma_h == 0 {
             height
         } else {
             -((-height) >> log2_chroma_h)

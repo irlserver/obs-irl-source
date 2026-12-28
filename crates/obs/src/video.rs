@@ -74,6 +74,69 @@ impl ColorRange {
     }
 }
 
+/// Pre-resolved libobs colour matrix and range parameters for a
+/// `(VideoFormat, ColorSpace, ColorRange)` triple, cacheable across frames.
+#[derive(Debug, Clone, Copy)]
+pub struct ColorParams {
+    color_matrix: [f32; 16],
+    color_range_min: [f32; 3],
+    color_range_max: [f32; 3],
+    full_range: bool,
+}
+
+impl ColorParams {
+    /// Resolve colour parameters via `video_format_get_parameters_for_format`,
+    /// falling back to BT.709 and then BT.709 limited range when libobs rejects
+    /// the combination.
+    #[must_use]
+    pub fn resolve(format: VideoFormat, cs: ColorSpace, range: ColorRange) -> Self {
+        let mut params = Self {
+            color_matrix: [0.0; 16],
+            color_range_min: [0.0; 3],
+            color_range_max: [0.0; 3],
+            full_range: range == ColorRange::Full,
+        };
+        let sys_fmt = format.to_sys();
+        if params.fill(sys_fmt, cs.to_sys(), range.to_sys()) {
+            return params;
+        }
+        if params.fill(
+            sys_fmt,
+            obs_sys::video_colorspace::VIDEO_CS_709,
+            range.to_sys(),
+        ) {
+            return params;
+        }
+        params.full_range = false;
+        params.fill(
+            sys_fmt,
+            obs_sys::video_colorspace::VIDEO_CS_709,
+            obs_sys::video_range_type::VIDEO_RANGE_PARTIAL,
+        );
+        params
+    }
+
+    fn fill(
+        &mut self,
+        format: obs_sys::video_format,
+        cs: obs_sys::video_colorspace,
+        range: obs_sys::video_range_type,
+    ) -> bool {
+        // SAFETY: the three out-parameters are fixed-size arrays (16 / 3 / 3 floats),
+        // matching the widths libobs writes.
+        unsafe {
+            obs_sys::video_format_get_parameters_for_format(
+                cs,
+                range,
+                format,
+                self.color_matrix.as_mut_ptr(),
+                self.color_range_min.as_mut_ptr(),
+                self.color_range_max.as_mut_ptr(),
+            )
+        }
+    }
+}
+
 /// An `obs_source_frame` under construction, borrowing its planes.
 ///
 /// The borrow is what makes the zero-copy path sound: libobs copies inside
@@ -81,6 +144,7 @@ impl ColorRange {
 /// cannot be released while OBS still reads it.
 pub struct VideoFrame<'a> {
     inner: obs_sys::obs_source_frame,
+    format: VideoFormat,
     _planes: PhantomData<&'a [u8]>,
 }
 
@@ -96,6 +160,7 @@ impl<'a> VideoFrame<'a> {
         inner.format = format.to_sys();
         Self {
             inner,
+            format,
             _planes: PhantomData,
         }
     }
@@ -125,51 +190,21 @@ impl<'a> VideoFrame<'a> {
         self
     }
 
-    /// Fill `color_matrix`, `color_range_min/max` and `full_range` through
-    /// `video_format_get_parameters_for_format`. Falls back to BT.709 when
-    /// libobs rejects the colour space, and to BT.709 limited range when it
-    /// rejects the range as well: a combination libobs does not know leaves
-    /// an all-zero matrix, which renders a YUV frame black. `full_range`
-    /// follows whichever range produced the matrix.
+    /// Apply pre-resolved [`ColorParams`] with no FFI calls.
     #[must_use]
-    pub fn colorimetry(mut self, cs: ColorSpace, range: ColorRange) -> Self {
-        self.inner.full_range = range == ColorRange::Full;
-
-        if self.fill_color_params(cs.to_sys(), range.to_sys()) {
-            return self;
-        }
-        if self.fill_color_params(obs_sys::video_colorspace::VIDEO_CS_709, range.to_sys()) {
-            return self;
-        }
-
-        self.inner.full_range = false;
-        self.fill_color_params(
-            obs_sys::video_colorspace::VIDEO_CS_709,
-            obs_sys::video_range_type::VIDEO_RANGE_PARTIAL,
-        );
+    pub fn color_params(mut self, params: &ColorParams) -> Self {
+        self.inner.color_matrix = params.color_matrix;
+        self.inner.color_range_min = params.color_range_min;
+        self.inner.color_range_max = params.color_range_max;
+        self.inner.full_range = params.full_range;
         self
     }
 
-    /// One `video_format_get_parameters_for_format` call against the frame's
-    /// own colour arrays. `false` means libobs knows no parameters for the
-    /// combination and left them untouched.
-    fn fill_color_params(
-        &mut self,
-        cs: obs_sys::video_colorspace,
-        range: obs_sys::video_range_type,
-    ) -> bool {
-        // SAFETY: the three out-parameters are the frame's own fixed-size
-        // arrays (16 / 3 / 3 floats), exactly the widths libobs writes.
-        unsafe {
-            obs_sys::video_format_get_parameters_for_format(
-                cs,
-                range,
-                self.inner.format,
-                self.inner.color_matrix.as_mut_ptr(),
-                self.inner.color_range_min.as_mut_ptr(),
-                self.inner.color_range_max.as_mut_ptr(),
-            )
-        }
+    /// Resolve and apply colour parameters for `(self.format, cs, range)`.
+    #[must_use]
+    pub fn colorimetry(self, cs: ColorSpace, range: ColorRange) -> Self {
+        let params = ColorParams::resolve(self.format, cs, range);
+        self.color_params(&params)
     }
 
     #[doc(hidden)]
