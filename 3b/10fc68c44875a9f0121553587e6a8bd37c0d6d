@@ -1,0 +1,21 @@
+crates/irl-source/src/audio/pump.rs
+  s_9277ec8d117b4a::t_95f849515cb100 64-94,150,153-190,213,222,256,259,338,340,358,369,388-390,393-395,401,412,417-426,490,502,506-512
+crates/irl-source/src/receiver/audio_in.rs
+  s_9277ec8d117b4a::t_6338aac34f143c 27-43,53-64,99,101-102,108,146,223,225,249,290-349
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3b10fc68c44875a9f0121553587e6a8bd37c0d6d",
+  "prompts": {},
+  "sessions": {
+    "s_9277ec8d117b4a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5605a25b-8ebd-440d-bfba-787e2e6a3dc9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
