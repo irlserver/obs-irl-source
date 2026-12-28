@@ -564,6 +564,157 @@ build_ffmpeg() {
 			fi
 			echo "patched D3D11VA download to av_image_copy_uc_from"
 		fi
+
+		# Upstream bug + stall fix (ported from deckard-ffmpeg 303a126591,
+		# BSD-2-Clause):
+		#   1. d3d11va_transfer_data holds device_hwctx->lock when calling
+		#      d3d11va_create_staging_texture; returning early on error
+		#      leaks the lock and deadlocks subsequent D3D11 decode/transfer.
+		#   2. ff_dxva2_common_end_frame sleeps with av_usleep(2000) when
+		#      DecoderBeginFrame returns E_PENDING, which hits Win32's
+		#      ~15.6 ms Sleep() quantum (~1 frame at 60fps). Use a 0.5 ms
+		#      Win10 high-resolution waitable timer instead, falling back
+		#      to av_usleep(1000) when unavailable.
+		local py
+		py="$(command -v python3 || command -v python)"
+		"${py}" - "$(npath "${ff}")" <<'PY'
+import pathlib
+import sys
+
+ff = pathlib.Path(sys.argv[1])
+
+def patch_once(rel: str, marker: str, edits: list[tuple[str, str, str]]) -> bool:
+    path = ff / rel
+    text = path.read_text(encoding="utf-8")
+    if marker in text:
+        return False
+    for name, old, new in edits:
+        if text.count(old) != 1:
+            print(
+                f"Windows D3D11VA/DXVA2 patch: {rel} ({name}) anchor not found "
+                f"exactly once (found {text.count(old)})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        text = text.replace(old, new, 1)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+if patch_once(
+    "libavutil/hwcontext_d3d11va.c",
+    "/* IRL_D3D11VA_UNLOCK_LEAK_FIX */",
+    [
+        (
+            "staging texture error unlock",
+            """        res = d3d11va_create_staging_texture(ctx, desc.Format);
+        if (res < 0)
+            return res;""",
+            """        res = d3d11va_create_staging_texture(ctx, desc.Format);
+        if (res < 0) {
+            /* IRL_D3D11VA_UNLOCK_LEAK_FIX */
+            device_hwctx->unlock(device_hwctx->lock_ctx);
+            return res;
+        }""",
+        ),
+    ],
+):
+    print("patched D3D11VA staging texture unlock leak")
+
+if patch_once(
+    "libavcodec/dxva2_internal.h",
+    "wait_timer_init",
+    [
+        (
+            "wait_timer fields",
+            """    ID3D11Texture2D                *d3d11_texture;
+#endif""",
+            """    ID3D11Texture2D                *d3d11_texture;
+#endif
+
+#ifdef _WIN32
+    HANDLE                          wait_timer;
+    int                             wait_timer_init;
+#endif""",
+        ),
+    ],
+):
+    print("patched dxva2_internal.h with high-res wait timer fields")
+
+if patch_once(
+    "libavcodec/dxva2.c",
+    "dxva2_wait_pending",
+    [
+        (
+            "uninit timer handle",
+            """#if CONFIG_DXVA2
+    if (sctx->dxva2_service)
+        IDirectXVideoDecoderService_Release(sctx->dxva2_service);
+#endif
+
+    return 0;
+}""",
+            """#if CONFIG_DXVA2
+    if (sctx->dxva2_service)
+        IDirectXVideoDecoderService_Release(sctx->dxva2_service);
+#endif
+
+#ifdef _WIN32
+    if (sctx->wait_timer) {
+        CloseHandle(sctx->wait_timer);
+        sctx->wait_timer = NULL;
+    }
+    sctx->wait_timer_init = 0;
+#endif
+
+    return 0;
+}
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+{
+    if (sctx) {
+        if (!sctx->wait_timer_init) {
+            sctx->wait_timer_init = 1;
+            sctx->wait_timer = CreateWaitableTimerExW(NULL, NULL,
+                                                      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                      TIMER_ALL_ACCESS);
+        }
+        if (sctx->wait_timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -5000LL; /* 500 us */
+            if (SetWaitableTimer(sctx->wait_timer, &due, 0, NULL, NULL, FALSE)) {
+                WaitForSingleObject(sctx->wait_timer, 5);
+                return;
+            }
+        }
+    }
+    av_usleep(1000);
+}
+#else
+static void dxva2_wait_pending(FFDXVASharedContext *sctx)
+{
+    av_usleep(2000);
+}
+#endif""",
+        ),
+        (
+            "E_PENDING wait loop",
+            """        if (hr != E_PENDING || ++runs > 50)
+            break;
+        ff_dxva2_unlock(avctx);
+        av_usleep(2000);""",
+            """        if (hr != E_PENDING || ++runs > 200)
+            break;
+        ff_dxva2_unlock(avctx);
+        dxva2_wait_pending(avctx->hwaccel_context ? NULL : sctx);""",
+        ),
+    ],
+):
+    print("patched dxva2.c E_PENDING wait to high-res timer")
+PY
 	fi
 
 	# VAAPI vaMapBuffer2: FFmpeg 9.0 calls vaMapBuffer2 when the libva headers
