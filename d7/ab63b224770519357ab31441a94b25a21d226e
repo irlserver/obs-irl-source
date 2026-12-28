@@ -1,0 +1,40 @@
+crates/ffmpeg/src/codec.rs
+  h_10d2e54b37dca7 191,193-194
+crates/ffmpeg/src/frame.rs
+  h_10d2e54b37dca7 15-17,54-62,174-179,181-203,205-208,210-211,213-251,276-277
+crates/ffmpeg/src/hw.rs
+  h_10d2e54b37dca7 71-73,81,84-115,127-129,159-161,166-171
+crates/ffmpeg/src/packet.rs
+  h_10d2e54b37dca7 63-71
+crates/irl-core/src/audio_buffer.rs
+  h_10d2e54b37dca7 87-91,96,108,138-140,144-150,172-173,176,199-202,246,295-297
+crates/irl-source/src/log.rs
+  h_10d2e54b37dca7 3-4,31,72-82,85-88,121,124-127,161,176
+crates/irl-source/src/receiver/decode.rs
+  h_10d2e54b37dca7 152,164
+crates/irl-source/src/video/decode.rs
+  h_10d2e54b37dca7 68-69,71-72
+crates/irl-source/src/video/intake.rs
+  h_10d2e54b37dca7 90-117,161
+crates/irl-source/src/video/output.rs
+  h_10d2e54b37dca7 8,173-189,197-201,203-204,208-209,260,263
+crates/irl-source/src/video/thread.rs
+  h_10d2e54b37dca7 99-100,115,155,307-313,315
+crates/obs/src/lib.rs
+  h_10d2e54b37dca7 25
+crates/obs/src/log.rs
+  h_10d2e54b37dca7 5,16-89,94
+crates/obs/src/video.rs
+  h_10d2e54b37dca7 77-139,147,163,193,195-199,203-207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d7ab63b224770519357ab31441a94b25a21d226e",
+  "prompts": {},
+  "humans": {
+    "h_10d2e54b37dca7": {
+      "author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
