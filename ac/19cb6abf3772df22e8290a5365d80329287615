@@ -1,0 +1,67 @@
+crates/ffmpeg/src/swr.rs
+  s_9277ec8d117b4a::t_e38d0c4ec94248 97-100,106-130,205-208,213,284,286-291
+crates/irl-core/src/speed.rs
+  s_9277ec8d117b4a::t_0f24f3b64cd585 5-8,93-94,122-127,129,140,268
+crates/irl-core/src/sync.rs
+  s_9277ec8d117b4a::t_d9ca5fd4ec4e0b 865
+crates/irl-provider/src/oauth.rs
+  s_9277ec8d117b4a::t_4e2d26d33ac23a 176-181,191-202,268,278-279
+crates/irl-provider/src/registry.rs
+  s_9277ec8d117b4a::t_eb4fda9672089b 130-131,174,461-466,496-498,503,532,535
+crates/irl-source/src/audio/hold.rs
+  s_46e061b8976f76::t_2e2d96178d8d6e 10,37-43,49,55-75,77,194
+crates/irl-source/src/audio/mod.rs
+  s_46e061b8976f76::t_dcd7c8de987e33 74-103
+crates/irl-source/src/audio/pump.rs
+  s_46e061b8976f76::t_4197dc4a002753 615-617,619
+crates/irl-source/src/config.rs
+  s_46e061b8976f76::t_332fbab308f5ed 13-29,45,49-50,65,67,70-72,74,76,78,80,108,121-133
+crates/irl-source/src/decode_util.rs
+  s_46e061b8976f76::t_daa0a71b185b1b 66-76,78,80-82,85-86,89,92-122
+crates/irl-source/src/providers.rs
+  s_46e061b8976f76::t_fd698bc4d167fe 30
+crates/irl-source/src/receiver/audio_in.rs
+  s_46e061b8976f76::t_039e81452d9399 372-374,377
+crates/irl-source/src/receiver/decode.rs
+  s_46e061b8976f76::t_aea3c695315cda 5,8-10,58-60,62-104
+crates/irl-source/src/receiver/stream.rs
+  s_46e061b8976f76::t_6e5001c563ee5a 408-415
+crates/irl-source/src/settings.rs
+  s_46e061b8976f76::t_ef32b980dd7b07 8,13,15-30,39,41,52,60,63,76,80,88-91
+crates/irl-source/src/shared.rs
+  s_46e061b8976f76::t_8a6c80479c3cf3 30-51,54-74,249-267
+crates/irl-source/src/video/decode.rs
+  s_46e061b8976f76::t_75ba6db0ffc1aa 5,8,63-64,66,68-86
+crates/irl-source/src/video/thread.rs
+  s_46e061b8976f76::t_2e8cd98e7dd918 286
+crates/obs/src/proc.rs
+  s_9277ec8d117b4a::t_41015dce3421e4 89-90,92,144-152,154,158,162,173,177,181,185,189
+crates/obs/src/source.rs
+  s_9277ec8d117b4a::t_e9bd5511aa4fc2 282,284
+crates/obs/src/websocket.rs
+  s_9277ec8d117b4a::t_915cefd5bbe651 52,54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ac19cb6abf3772df22e8290a5365d80329287615",
+  "prompts": {},
+  "sessions": {
+    "s_46e061b8976f76": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c949e2c5-35ed-4c20-accb-8a65f4ad4b79",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    },
+    "s_9277ec8d117b4a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5605a25b-8ebd-440d-bfba-787e2e6a3dc9",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
