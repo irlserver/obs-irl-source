@@ -1,0 +1,14 @@
+crates/irl-source/tests/provider_seam.rs
+  h_10d2e54b37dca7 87-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a7932ec17b761e0aef79084a13318b6aae59f597",
+  "prompts": {},
+  "humans": {
+    "h_10d2e54b37dca7": {
+      "author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
