@@ -84,7 +84,8 @@ fn the_streaming_path_does_not_know_about_providers() {
     );
     let config = include_str!("../src/config.rs");
     assert!(
-        config.contains("get_str(c\"url\")"),
+        config.contains("pub const URL: &CStr = c\"url\";")
+            && config.contains("get_str(keys::URL)"),
         "Config::load no longer reads the `url` key the picker writes into"
     );
     assert!(
