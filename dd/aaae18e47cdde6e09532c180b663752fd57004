@@ -1,0 +1,14 @@
+deps/build-deps.sh
+  h_10d2e54b37dca7 567-717
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ddaaae18e47cdde6e09532c180b663752fd57004",
+  "prompts": {},
+  "humans": {
+    "h_10d2e54b37dca7": {
+      "author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
